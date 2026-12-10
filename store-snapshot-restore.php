@@ -15,8 +15,9 @@ final class SnapshotRestore
     {
         $kit = $arguments[1] === 'restore-kit';
         if (count($arguments) !== ($kit ? 6 : 5)) {
-            throw new SnapshotError(snapshotUsagePrefix() . 'restore-snapshot /mapping /reviewed/snapshot.zip /new/output-dir'
-                . ' or restore-kit /mapping /reviewed/snapshot.zip /reviewed/kit.zip /new/output-dir');
+            throw new SnapshotError(snapshotUsagePrefix($arguments[0]) . ($kit
+                ? 'restore-kit /mapping /reviewed/snapshot.zip /reviewed/kit.zip /new/output-dir'
+                : 'restore-snapshot /mapping /reviewed/snapshot.zip /new/output-dir'));
         }
         if (!class_exists(ZipArchive::class)) {
             throw new SnapshotError('Restore requires PHP zip.');

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import pty
 import re
 import shlex
 import shutil
@@ -119,12 +120,41 @@ return array(
         return target
 
     def run_export(self, urls=None, scanner=None, store='default', extra=(), key=None):
+        scanners = [scanner] if scanner else ([] if PHAR else [SCANNER])
         return subprocess.run([*EXPORTER, store, str(self.output),
-                               *(urls or self.urls()), scanner or SCANNER, *extra], cwd=self.root,
+                               *(urls or self.urls()), *scanners, *extra], cwd=self.root,
                               input=key, text=True, capture_output=True, timeout=60)
 
     def urls(self):
         return [f'http://127.0.0.1:{self.server.server_port}{path}' for path in self.server.pages]
+
+    @unittest.skipUnless(PHAR, 'Requires the packaged PHAR')
+    def test_guided_export_uses_bundled_scanner_and_prints_output(self):
+        for cwd, build_answers in ((self.root, ['']), (self.root.parent, ['missing', str(self.root)])):
+            with self.subTest(cwd=cwd):
+                terminal, stdin = pty.openpty()
+                self.addCleanup(os.close, terminal)
+                self.addCleanup(os.close, stdin)
+                answers = [*build_answers, '', '', *self.urls()]
+                os.write(terminal, ('\n'.join(answers) + '\n').encode())
+                prior = set(self.root.parent.glob('securedelegate-*'))
+                result = subprocess.run(EXPORTER, cwd=cwd, stdin=stdin, text=True, capture_output=True,
+                                        env={**os.environ, 'HOME': str(self.root.parent)}, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count('Magento build directory'), len(build_answers))
+                self.assertEqual(result.stdout.count('Homepage URL'), 2)
+                self.assertIn('Product detail page URL', result.stdout)
+                self.assertIn('Category listing page URL', result.stdout)
+                (output,) = set(self.root.parent.glob('securedelegate-*')) - prior
+                self.assertIn(str(output / 'snapshot.zip'), result.stdout)
+                self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(set(path.name for path in output.iterdir()),
+                                 {'manifest.json', 'snapshot.zip', 'snapshot.zip.sha256'})
+                with zipfile.ZipFile(output / 'snapshot.zip') as archive:
+                    receipt = json.loads(archive.read('magelens-snapshot.json'))
+                    self.assertEqual(receipt['storeCode'], 'default')
+                    self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
+                self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
 
     def blocked(self, result, message):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

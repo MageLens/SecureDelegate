@@ -39,23 +39,18 @@ jobs:
       - uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc # 2.37.1
         with:
           php-version: '8.3'
-          extensions: curl, fileinfo, phar, sodium, tokenizer, zip
+          extensions: curl, fileinfo, phar, sodium, tokenizer, zip, zlib
           coverage: none
-      - name: Install Gitleaks
+      - name: Download the bundled Gitleaks binaries
         run: |
-          archive="$RUNNER_TEMP/gitleaks_8.30.1_linux_x64.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
-            --output "$archive"
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum --check
-          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
-          echo "MAGELENS_SNAPSHOT_GITLEAKS=$RUNNER_TEMP/gitleaks" >> "$GITHUB_ENV"
+          bash download-gitleaks.sh "$RUNNER_TEMP/gitleaks-bundle"
       - name: Build and smoke-test the PHAR
         env:
           PHAR: ${{ steps.version.outputs.phar }}
         run: |
-          php -d phar.readonly=0 build-phar.php "$PHAR"
-          MAGELENS_SNAPSHOT_PHAR="$PHAR" python3 store-snapshot.test.py -v
+          php -d phar.readonly=0 build-phar.php "$PHAR" "$RUNNER_TEMP/gitleaks-bundle"
+          MAGELENS_SNAPSHOT_GITLEAKS="$RUNNER_TEMP/gitleaks-bundle/gitleaks-linux-x64" \
+            MAGELENS_SNAPSHOT_PHAR="$PHAR" python3 store-snapshot.test.py -v
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name == 'release'
         with:
