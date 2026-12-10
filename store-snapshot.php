@@ -1,0 +1,703 @@
+<?php
+/*
+ * Copyright (c)  MageLens
+ */
+
+declare(strict_types=1);
+
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
+final class SnapshotError extends RuntimeException {}
+require __DIR__ . '/store-snapshot-config.php';
+
+final class StoreSnapshot
+{
+    private const TREES = ['app/code', 'app/design', 'app/i18n', 'lib', 'setup', 'vendor', 'phpserver', 'pub/errors'];
+    private const REQUIRED = [
+        'app/autoload.php', 'app/bootstrap.php', 'app/etc/NonComposerComponentRegistration.php',
+        'app/etc/di.xml', 'app/etc/registration_globlist.php', 'app/etc/vendor_path.php',
+        'bin/magento', 'composer.json', 'composer.lock', 'pub/index.php', 'vendor/autoload.php',
+        'vendor/composer/ClassLoader.php', 'vendor/composer/autoload_real.php', 'vendor/composer/autoload_static.php',
+        'vendor/composer/installed.json',
+    ];
+    private const OPTIONAL = [
+        '.htaccess', 'app/.htaccess', 'app/etc/db_schema.xml', 'pub/.htaccess', 'pub/cron.php',
+        'pub/get.php', 'pub/health_check.php', 'pub/static.php', 'pub/static/.htaccess', 'pub/media/.htaccess',
+        'COPYING.txt', 'LICENSE.txt', 'LICENSE_AFL.txt',
+    ];
+    private const COMPOSER = ['composer.json', 'composer.lock', 'installed.json'];
+    private const ASSETS = [
+        'gif' => ['image/gif'], 'ico' => ['image/x-icon', 'image/vnd.microsoft.icon'],
+        'jpeg' => ['image/jpeg'], 'jpg' => ['image/jpeg'], 'png' => ['image/png'], 'webp' => ['image/webp'],
+        'otf' => ['font/otf', 'font/sfnt', 'application/vnd.ms-opentype'],
+        'ttf' => ['font/ttf', 'font/sfnt', 'application/x-font-ttf', 'application/font-sfnt'],
+        'woff' => ['font/woff', 'application/font-woff'], 'woff2' => ['font/woff2'],
+        'eot' => ['application/vnd.ms-fontobject'],
+    ];
+    private const MAX_ENTRIES = 150_000;
+    private const MAX_FILE = 24_000_000;
+    private const MAX_BYTES = 2_000_000_000;
+
+    private array $entries = [];
+    private array $caseInsensitivePaths = [];
+    private int $bytes = 0;
+    private int $visited = 0;
+    private finfo $type;
+
+    public function __construct(private string $root, private string $work, private string $scanner)
+    {
+        $this->type = new finfo(FILEINFO_MIME_TYPE);
+        foreach (['payload', 'scan', 'result'] as $directory) {
+            if (!mkdir($work . '/' . $directory, 0700)) {
+                throw new SnapshotError('Cannot create private snapshot staging.');
+            }
+        }
+    }
+
+    public static function inside(string $path, string $directory): bool
+    {
+        return $path === $directory || str_starts_with($path, $directory . '/');
+    }
+
+    private static function url(string $url): array
+    {
+        $parts = parse_url($url);
+        if (!$parts || !in_array($parts['scheme'] ?? '', ['https', 'http'], true)
+            || !isset($parts['host']) || array_intersect(['user', 'pass', 'query', 'fragment'], array_keys($parts))
+            || preg_match('/[\x00-\x20\x7f\\\\]/', $url) || strlen($url) > 2048) {
+            throw new SnapshotError('Use absolute HTTP(S) storefront URLs without credentials, queries or fragments.');
+        }
+        $port = $parts['port'] ?? ($parts['scheme'] === 'https' ? 443 : 80);
+        $path = $parts['path'] ?? '/';
+        $decoded = rawurldecode($path);
+        if (preg_match('~(?:^|/)\.{1,2}(?:/|$)|[\x00-\x20\x7f\\\\]~', $decoded) || str_starts_with($decoded, '//')) {
+            throw new SnapshotError('Use canonical storefront URL paths.');
+        }
+        return [$parts['scheme'] . '://' . strtolower($parts['host']) . ':' . $port, rtrim($decoded, '/') ?: '/'];
+    }
+
+    private static function storefront(string $store, array $urls): array
+    {
+        $endpoints = array_map(self::url(...), $urls);
+        if (count(array_unique(array_column($endpoints, 0))) !== 1 || count(array_unique(array_column($endpoints, 1))) !== 3) {
+            throw new SnapshotError('Homepage, PDP and PLP must be three distinct pages on the same origin.');
+        }
+        $receipt = ['storefrontReachability' => [], 'storefrontChecks' => []];
+        foreach ($urls as $page => $url) {
+            $bytes = 0;
+            $evidence = [];
+            $readingHeaders = false;
+            $curl = curl_init($url);
+            curl_setopt_array($curl, [
+                CURLOPT_PROTOCOLS_STR => 'HTTP,HTTPS', CURLOPT_FOLLOWLOCATION => false,
+                CURLOPT_SSL_VERIFYHOST => 2, CURLOPT_SSL_VERIFYPEER => true, CURLOPT_PROXY => '',
+                CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_TIMEOUT => 15, CURLOPT_USERAGENT => 'MageLens Snapshot',
+                CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$evidence, &$readingHeaders): int {
+                    if (str_starts_with($line, 'HTTP/')) {
+                        $evidence = [];
+                        $readingHeaders = true;
+                    } elseif (trim($line) === '') {
+                        $readingHeaders = false;
+                    } elseif ($readingHeaders && preg_match('/\A(x-magelens-store-code|x-magelens-page-type):([^\r\n]*)/i', $line, $match)) {
+                        $header = strtolower($match[1]);
+                        $evidence[$header] = isset($evidence[$header]) ? false : trim($match[2]);
+                    }
+                    return strlen($line);
+                },
+                CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$bytes): int {
+                    $bytes += strlen($chunk);
+                    return $bytes <= 8_000_000 ? strlen($chunk) : 0;
+                },
+            ]);
+            $success = curl_exec($curl);
+            $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+            $type = strtolower((string) curl_getinfo($curl, CURLINFO_CONTENT_TYPE));
+            unset($curl);
+            if ($success !== true || $status !== 200 || $bytes === 0 || !preg_match('~\Atext/html(?:\s*;|\z)~', $type)) {
+                throw new SnapshotError("Storefront {$page} check failed (HTTP {$status}). Expected a nonempty HTTP 200 HTML response.");
+            }
+            $servedStore = $evidence['x-magelens-store-code'] ?? null;
+            $servedPage = $evidence['x-magelens-page-type'] ?? null;
+            if (($servedStore !== null && $servedStore !== $store) || ($servedPage !== null && $servedPage !== $page)) {
+                throw new SnapshotError("Storefront {$page} response identified a different store or page type, or supplied ambiguous evidence.");
+            }
+            $receipt['storefrontReachability'][$page] = $status;
+            if ($servedStore === $store && $servedPage === $page) {
+                $receipt['storefrontChecks'][$page] = ['storeCode' => $store, 'pageType' => $page];
+            }
+        }
+        if ($receipt['storefrontChecks'] === []) {
+            unset($receipt['storefrontChecks']);
+        }
+        return $receipt;
+    }
+
+    private static function prohibited(string $part): bool
+    {
+        $name = strtolower($part);
+        if ($name === '.htaccess') {
+            return false;
+        }
+        return str_starts_with($name, '.') || in_array($part, ['var', 'logs', 'session', 'sessions'], true)
+            || preg_match(
+            '~\A(?:auth\.json(?:\..*)?|env(?:\..*)?|environment\.php(?:\..*)?|node_modules|backups?|dumps?'
+            . '|secrets?|credentials?|tests?|testsuite|fixtures?|__tests__|git(?:dir)?)\z'
+            . '|(?:\A|[._-])(?:secret|credentials?|id_rsa|id_ed25519)(?:[._-]|\z)'
+            . '|\.(?:sql|sqlite[0-9]*|db|env|log|bak|backup|dump|pem|key|p8|p12|pfx|ppk|jks|kdbx|keystore|crt|cer|der|gpg|asc|sig'
+            . '|zip|gz|bz2|xz|tar|tgz|rar|7z|phar|pdf|docx?|xlsx?|pptx?|exe|so|dll)(?:\.|\z)~D',
+            $name,
+        ) === 1;
+    }
+
+    private function inspect(string $relative, bool $required): ?array
+    {
+        $path = $this->root;
+        $parts = explode('/', $relative);
+        foreach ($parts as $index => $part) {
+            clearstatcache(true);
+            if (!preg_match('~\A[A-Za-z0-9_@.+(), !\[\]$=-]{1,200}\z~D', $part)
+                || preg_match('~(?:[. ]\z|\A(?:aux|con|nul|prn|com[1-9]|lpt[1-9])(?:\.|\z))~iD', $part)) {
+                throw new SnapshotError('A source path cannot be safely represented in a portable ZIP.');
+            }
+            $path .= '/' . $part;
+            $info = @lstat($path);
+            if ($info === false) {
+                if (!$required && is_readable(dirname($path)) && is_executable(dirname($path))) {
+                    return null;
+                }
+                throw new SnapshotError('An installed Magento source path is missing or unreadable.');
+            }
+            $kind = $info['mode'] & 0170000;
+            if (($kind !== 0040000 && ($kind !== 0100000 || $index !== array_key_last($parts)))
+                || ($kind === 0100000 && $info['nlink'] !== 1) || realpath($path) !== $path) {
+                throw new SnapshotError('A selected source path is a link, special file or indirect path. Use a self-contained installed build.');
+            }
+        }
+        return $info;
+    }
+
+    private static function sameFile(array $expected, array|false|null $actual): bool
+    {
+        if (!$actual) {
+            return false;
+        }
+        foreach (['dev', 'ino', 'mode', 'nlink', 'size', 'mtime', 'ctime'] as $name) {
+            if ($expected[$name] !== $actual[$name]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private function read(string $path, array $info): string
+    {
+        if (($info['mode'] & 0170000) !== 0100000 || $info['size'] > self::MAX_FILE) {
+            throw new SnapshotError('A selected Magento file exceeds the file limit or is unreadable.');
+        }
+        $handle = @fopen($this->root . '/' . $path, 'rb');
+        if ($handle === false) {
+            throw new SnapshotError('Cannot open a selected Magento file.');
+        }
+        try {
+            $before = fstat($handle);
+            $bytes = self::sameFile($info, $before)
+                ? stream_get_contents($handle, self::MAX_FILE + 1) : false;
+            if ($bytes === false || strlen($bytes) !== $info['size'] || !self::sameFile($info, fstat($handle))
+                || !self::sameFile($info, $this->inspect($path, true))) {
+                throw new SnapshotError('A selected Magento file changed during export. Use a stable build.');
+            }
+            return $bytes;
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    private static function secretAssignment(string $bytes): bool
+    {
+        $patterns = <<<'REGEX'
+~-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\r\n]+[A-Za-z0-9+/]{20,}
+|(?i:https?|ftp|redis|amqps?|mysql|postgres(?:ql)?|mongodb(?:\+srv)?)://[^\s/"'<>]+:[^\s/"'<>]+@
+|(?<![\w-])(?i:db_password|database_password|aws_secret_access_key|api_secret|client_secret|api_key|access_token|refresh_token)["']?
+  \s*(?:=>|=|:)\s*(["'])[a-zA-Z0-9._+/\~@=!?-]{6,}\1
+~x
+REGEX;
+        return preg_match($patterns, $bytes) !== 0;
+    }
+
+    private static function composerFields(mixed $value, string $file): void
+    {
+        if (is_string($value)) {
+            $decoded = rawurldecode($value);
+            if (preg_match('~(?:https?|ftp)://[^\s/"\'<>]+@|[?&#](?:access[_-]?token|auth|token|key|password|signature|secret|api[_-]?key)=|\A(?:authorization|proxy-authorization|x-api-key|cookie)\s*:~i', $decoded)) {
+                throw new SnapshotError("Credential-bearing URL or header in Composer {$file} metadata.");
+            }
+        }
+        if (is_array($value)) {
+            foreach ($value as $key => $child) {
+                if ($child !== null && $child !== '' && $child !== [] && preg_match('~\A(?:headers?|http-basic|bearer|github-oauth|gitlab-oauth|gitlab-token|bitbucket-oauth|authorization|proxy-authorization|x-api-key|cookie|password|api[-_]?key|client[-_]?secret|access[-_]?token|private[-_]?key)\z~iD', (string) $key)) {
+                    throw new SnapshotError("Credential field in Composer {$file} metadata.");
+                }
+                self::composerFields($child, $file);
+            }
+        }
+    }
+
+    private function stage(string $path, string $bytes, int $permissions): void
+    {
+        $id = count($this->entries) + 1;
+        $this->bytes += strlen($bytes);
+        $lower = strtolower($path);
+        if ($id > self::MAX_ENTRIES || $this->bytes > self::MAX_BYTES || strlen($path) > 480
+            || isset($this->caseInsensitivePaths[$lower])) {
+            throw new SnapshotError('The selected source exceeds snapshot limits or contains conflicting ZIP paths.');
+        }
+        $this->caseInsensitivePaths[$lower] = $id;
+        $file = basename($path);
+        if (in_array($file, self::COMPOSER, true)) {
+            $data = json_decode($bytes, true, 128);
+            if (!is_array($data)) {
+                throw new SnapshotError("Invalid Composer {$file} metadata.");
+            }
+            self::composerFields($data, $file);
+        }
+        if (self::secretAssignment($bytes) || self::secretAssignment($path)) {
+            $location = hash('sha256', $path);
+            throw new SnapshotError("Possible credential in snapshot entry {$id} (path SHA-256 {$location}).");
+        }
+        $extension = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+        $utf8 = preg_match('//u', $bytes) === 1;
+        $hasControls = preg_match('/[\x00-\x08\x0b\x0e-\x1f\x7f]/', $bytes) !== 0;
+        $text = (!$hasControls && ($utf8 || ($extension === 'php' && str_starts_with($bytes, '<?php'))
+                || $this->type->buffer($bytes) === 'text/plain'))
+            || ($utf8 && $extension === 'js' && $this->type->buffer($bytes) === 'application/javascript');
+        // HTML Purifier loads this serialized configuration schema at runtime. Scan it as bytes without decoding objects.
+        $schema = $path === 'vendor/ezyang/htmlpurifier/library/HTMLPurifier/ConfigSchema/schema.ser'
+            && $utf8 && str_starts_with($bytes, 'O:25:"HTMLPurifier_ConfigSchema":')
+            && preg_match('/[\x01-\x08\x0b\x0e-\x1f\x7f]/', $bytes) === 0;
+        $opaque = !$text && !$schema && !in_array($this->type->buffer($bytes), self::ASSETS[$extension] ?? [], true);
+        if ($opaque) {
+            $location = hash('sha256', $path);
+            throw new SnapshotError("Unsupported binary content in snapshot entry {$id} (path SHA-256 {$location}).");
+        }
+        $this->write("payload/{$id}", $bytes);
+        // Neutral names bypass filename allowlists. A prefix prevents binary-type filtering on the exported bytes.
+        if ($bytes === '') {
+            if (!link("{$this->work}/payload/{$id}", "{$this->work}/scan/{$id}.txt")) {
+                throw new SnapshotError('Cannot stage an empty file for secret scanning.');
+            }
+        } else {
+            $this->write("scan/{$id}.txt", "\n" . $bytes);
+        }
+        $mode = ($permissions & 0111) ? 0755 : 0644;
+        $this->entries[$id] = ['path' => $path, 'bytes' => strlen($bytes), 'sha256' => hash('sha256', $bytes), 'mode' => $mode];
+    }
+
+    private function write(string $path, string $bytes): void
+    {
+        if (file_put_contents($this->work . '/' . $path, $bytes) !== strlen($bytes)) {
+            throw new SnapshotError('Cannot write private snapshot staging.');
+        }
+    }
+
+    private function walk(string $path, ?array $info, int $depth = 0): void
+    {
+        if ($info === null) {
+            return;
+        }
+        if (++$this->visited > self::MAX_ENTRIES * 2 || $depth > 32) {
+            throw new SnapshotError('The selected source exceeds traversal limits.');
+        }
+        if (($info['mode'] & 0170000) === 0100000) {
+            $this->stage($path, $this->read($path, $info), $info['mode']);
+            return;
+        }
+        $children = scandir($this->root . '/' . $path);
+        if ($children === false) {
+            throw new SnapshotError('Cannot list an allowlisted Magento directory.');
+        }
+        foreach ($children as $name) {
+            if (!self::prohibited($name)) {
+                $relative = $path . '/' . $name;
+                $this->walk($relative, $this->inspect($relative, true), $depth + 1);
+            }
+        }
+    }
+
+    private function scan(): void
+    {
+        $this->write('scan/paths.txt', implode("\n", array_column($this->entries, 'path')) . "\n");
+        $this->write('scan.toml', "[extend]\nuseDefault = true\n");
+        $this->write('ignore', '');
+        $command = [$this->scanner, 'dir', 'scan', '--config', 'scan.toml', '--gitleaks-ignore-path', 'ignore',
+            '--ignore-gitleaks-allow', '--redact=100', '--exit-code=42', '--log-level=warn', '--no-banner',
+            '--timeout=600', '--max-decode-depth=2', '--report-format=template', '--report-template=report.tmpl', '--report-path=findings'];
+        // Report only numeric staging IDs and locations. Keep scanner diagnostics out of console and receipts.
+        $this->write('report.tmpl', '{{range .}}{{.File}}:{{.StartLine}}{{"\n"}}{{end}}');
+        $process = proc_open($command, [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'],
+            2 => ['file', $this->work . '/scanner.log', 'w']], $pipes, $this->work, ['HOME' => $this->work, 'TMPDIR' => $this->work, 'PATH' => '/usr/bin:/bin']);
+        if (!is_resource($process)) {
+            throw new SnapshotError('Cannot start the required secret scanner.');
+        }
+        $status = proc_close($process);
+        if ($status === 42) {
+            $report = file_get_contents($this->work . '/findings', false, null, 0, 262144) ?: '';
+            preg_match_all('~(?:^|\n)(?:scan/)?([0-9]+|paths)\.txt:([0-9]+)(?=\n|\z)~', $report, $matches, PREG_SET_ORDER);
+            $locations = [];
+            foreach (array_slice($matches, 0, 10) as [, $id, $line]) {
+                $path = $this->entries[(int) ($id === 'paths' ? $line : $id)]['path'] ?? '';
+                $file = basename($path);
+                $location = $id === 'paths' ? "filename at manifest entry {$line}" : "entry {$id} line " . max(1, (int) $line - 1);
+                if (in_array($file, self::COMPOSER, true)) {
+                    $location .= " ({$file})";
+                } elseif ($path !== '') {
+                    $location .= ' (path SHA-256 ' . hash('sha256', $path) . ')';
+                }
+                $locations[] = $location;
+            }
+            $details = $locations === [] ? '' : ' (' . implode(', ', $locations) . ')';
+            throw new SnapshotError("Secret scanner blocked the snapshot{$details}.");
+        }
+        if ($status !== 0 || filesize($this->work . '/scanner.log') !== 0) {
+            throw new SnapshotError('Secret scanning did not complete cleanly. Check that the supplied Gitleaks installation supports the documented options.');
+        }
+    }
+
+    private function archive(array $receipt): void
+    {
+        $archive = $this->work . '/result/snapshot.zip';
+        $zip = new ZipArchive();
+        if ($zip->open($archive, ZipArchive::CREATE | ZipArchive::EXCL) !== true) {
+            throw new SnapshotError('Cannot create the snapshot ZIP.');
+        }
+        foreach ($this->entries as $id => $entry) {
+            if (!$zip->addFile($this->work . '/payload/' . $id, $entry['path'])
+                || !$zip->setExternalAttributesName($entry['path'], ZipArchive::OPSYS_UNIX, (0100000 | $entry['mode']) << 16)
+                || !$zip->setMtimeName($entry['path'], 315532800)) {
+                throw new SnapshotError('Cannot add a verified input to the ZIP.');
+            }
+        }
+        if (!$zip->close() || $zip->open($archive, ZipArchive::RDONLY | ZipArchive::CHECKCONS) !== true
+            || $zip->numFiles !== count($this->entries)) {
+            throw new SnapshotError('Cannot verify the finished ZIP structure.');
+        }
+        foreach ($this->entries as $id => $entry) {
+            $stream = $zip->getStreamIndex($id - 1);
+            if ($zip->getNameIndex($id - 1) !== $entry['path'] || $stream === false) {
+                throw new SnapshotError('The finished ZIP inventory differs from the scanned inventory.');
+            }
+            $digest = hash_init('sha256');
+            $size = hash_update_stream($digest, $stream);
+            fclose($stream);
+            if ($size !== $entry['bytes'] || hash_final($digest) !== $entry['sha256']) {
+                throw new SnapshotError('The finished ZIP bytes differ from the scanned files.');
+            }
+        }
+        $zip->close();
+        $digest = hash_file('sha256', $archive);
+        if ($digest === false) {
+            throw new SnapshotError('Cannot hash the finished ZIP.');
+        }
+        $this->write('result/snapshot.zip.sha256', $digest . "  snapshot.zip\n");
+        $manifest = [...$receipt,
+            'zipSha256' => $digest, 'zipBytes' => filesize($archive), 'expandedBytes' => $this->bytes,
+            'files' => array_values($this->entries)];
+        $this->write('result/manifest.json', json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n");
+    }
+
+    private static function packagesByName(mixed $packages): array
+    {
+        if (!is_array($packages) || $packages === []) {
+            throw new SnapshotError('Composer package metadata is missing or invalid.');
+        }
+        $byName = [];
+        foreach ($packages as $package) {
+            $name = $package['name'] ?? null;
+            $version = $package['version'] ?? null;
+            if (!is_string($name) || !is_string($version) || isset($byName[$name])) {
+                throw new SnapshotError('Composer package metadata contains an invalid package record.');
+            }
+            $byName[$name] = $package;
+        }
+        return $byName;
+    }
+
+    private function stagedId(string $path): ?int
+    {
+        $id = $this->caseInsensitivePaths[strtolower($path)] ?? null;
+        return ($this->entries[$id]['path'] ?? null) === $path ? $id : null;
+    }
+
+    private function stagedBytes(string $path): ?string
+    {
+        $id = $this->stagedId($path);
+        if ($id === null) {
+            return null;
+        }
+        $bytes = file_get_contents("{$this->work}/payload/{$id}");
+        if ($bytes === false) {
+            throw new SnapshotError('Cannot read staged Composer data.');
+        }
+        return $bytes;
+    }
+
+    private static function packageDirectory(array $package): string
+    {
+        $path = $package['install-path'] ?? '';
+        if (!is_string($path) || !preg_match('~\A(\.\.?)/([a-z0-9][a-z0-9_.-]*(?:/[a-z0-9][a-z0-9_.-]*)?)\z~D', $path, $parts)) {
+            throw new SnapshotError('A Composer package is installed outside the supported vendor layout.');
+        }
+        $relative = ($parts[1] === '.' ? 'vendor/composer/' : 'vendor/') . $parts[2];
+        if (array_filter(explode('/', $relative), self::prohibited(...))) {
+            throw new SnapshotError('A Composer package path is excluded by the snapshot policy.');
+        }
+        return $relative;
+    }
+
+    private function requireEagerFile(string $directory, mixed $file): string
+    {
+        if (!is_string($file) || $file === '' || str_starts_with($file, '/')) {
+            throw new SnapshotError('Composer eager autoload entries must be relative file paths.');
+        }
+        $parts = [];
+        foreach (explode('/', $directory . $file) as $part) {
+            if ($part === '..') {
+                if (array_pop($parts) === null) {
+                    throw new SnapshotError('A Composer eager autoload path points outside the snapshot.');
+                }
+            } elseif ($part !== '' && $part !== '.') {
+                $parts[] = $part;
+            }
+        }
+        $path = implode('/', $parts);
+        if ($this->stagedId($path) === null) {
+            throw new SnapshotError('A Composer eager autoload file is missing from the snapshot (path SHA-256 '
+                . hash('sha256', $path) . ').');
+        }
+        return $path;
+    }
+
+    private function declaredEagerFiles(array $package, string $directory): array
+    {
+        $files = $package['autoload']['files'] ?? [];
+        if (!is_array($files) || !array_is_list($files)) {
+            throw new SnapshotError('Invalid Composer autoload.files metadata.');
+        }
+        return array_map(fn ($file) => $this->requireEagerFile($directory, $file), $files);
+    }
+
+    private function checkComposerPlatformCheck(): void
+    {
+        if ($this->stagedId('vendor/composer/platform_check.php') !== null) {
+            return;
+        }
+        // Composer can generate a loader without a platform check. Inspect the staged require expression.
+        $tokens = token_get_all($this->stagedBytes('vendor/composer/autoload_real.php'));
+        $tokens = array_values(array_filter($tokens, static fn ($token) =>
+            !is_array($token) || !in_array($token[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)));
+        foreach ($tokens as $index => $token) {
+            if (!is_array($token) || !in_array($token[0], [T_REQUIRE, T_REQUIRE_ONCE], true)) {
+                continue;
+            }
+            $start = $index + 1;
+            while (($tokens[$start] ?? null) === '(') {
+                $start++;
+            }
+            if (($tokens[$start][0] ?? null) === T_DIR && ($tokens[$start + 1] ?? null) === '.'
+                && in_array($tokens[$start + 2][1] ?? null, ["'/platform_check.php'", '"/platform_check.php"'], true)) {
+                throw new SnapshotError('The Composer loader requires vendor/composer/platform_check.php. Rebuild the Composer autoloader before exporting.');
+            }
+        }
+    }
+
+    private function generatedEagerFiles(string $path, bool $static): array
+    {
+        $source = $this->stagedBytes($path);
+        if ($source === null) {
+            return [];
+        }
+        // Inspect Composer's generated literal map without including customer PHP.
+        $code = '';
+        foreach (token_get_all($source) as $token) {
+            if (is_string($token)) {
+                $code .= $token;
+            } elseif (!in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true)) {
+                $code .= $token[1];
+            }
+        }
+        $start = $static ? 'public\s+static\s+\$files\s*=' : '\breturn\b';
+        if ($static && !preg_match('~' . $start . '~', $code)) {
+            return [];
+        }
+        if (!preg_match('~^\h*' . $start . '\s*array\s*\(\h*\R(.*?)^\h*\);\h*$~ms', $code, $map)) {
+            throw new SnapshotError('Unsupported generated Composer eager autoload map.');
+        }
+        $locations = $static ? ["__DIR__ . '/..'" => 'vendor/', "__DIR__ . '/../..'" => '']
+            : ['$vendorDir' => 'vendor/', '$baseDir' => ''];
+        $files = [];
+        foreach (explode("\n", trim($map[1])) as $line) {
+            $line = trim($line);
+            if (!preg_match("~\A'([a-f0-9]{32})' => (.+) \. '/([^']+)',\z~", $line, $row)
+                || !array_key_exists($row[2], $locations) || isset($files[$row[1]])) {
+                throw new SnapshotError('Unsupported generated Composer eager autoload entry.');
+            }
+            $files[$row[1]] = $this->requireEagerFile($locations[$row[2]], $row[3]);
+        }
+        return $files;
+    }
+
+    private function checkComposer(): void
+    {
+        $this->checkComposerPlatformCheck();
+        $root = json_decode($this->stagedBytes('composer.json'), true, 128, JSON_THROW_ON_ERROR);
+        $lock = json_decode($this->stagedBytes('composer.lock'), true, 128, JSON_THROW_ON_ERROR);
+        $inventory = json_decode($this->stagedBytes('vendor/composer/installed.json'), true, 128, JSON_THROW_ON_ERROR);
+        $locked = self::packagesByName($lock['packages'] ?? null);
+        $installed = self::packagesByName($inventory['packages'] ?? null);
+        foreach ($locked as $name => $package) {
+            if (($installed[$name]['version'] ?? null) !== $package['version']
+                || ($installed[$name]['type'] ?? 'library') !== ($package['type'] ?? 'library')) {
+                throw new SnapshotError('Installed Composer packages do not match the production package versions and types in composer.lock.');
+            }
+        }
+        $directories = [];
+        foreach ($this->entries as $entry) {
+            $path = $entry['path'];
+            while (str_starts_with($directory = dirname($path), 'vendor/') && !isset($directories[$directory])) {
+                $directories[$directory] = true;
+                $path = $directory;
+            }
+        }
+        $declared = $this->declaredEagerFiles($root, '');
+        $packageDirectories = [];
+        foreach ($installed as $name => $package) {
+            if (($package['type'] ?? null) === 'metapackage') {
+                continue;
+            }
+            $directory = self::packageDirectory($package);
+            if (isset($packageDirectories[$directory])) {
+                throw new SnapshotError('More than one installed Composer package uses the same vendor directory.');
+            }
+            $packageDirectories[$directory] = true;
+            if (!isset($directories[$directory])) {
+                throw new SnapshotError('A Composer package has no staged files (path SHA-256 '
+                    . hash('sha256', $directory) . '). Prepare the complete installed build.');
+            }
+            // A production autoload dump can leave development packages installed.
+            if (isset($locked[$name])) {
+                array_push($declared, ...$this->declaredEagerFiles($package, $directory . '/'));
+                array_push($declared, ...$this->declaredEagerFiles($locked[$name], $directory . '/'));
+            }
+        }
+        $generated = $this->generatedEagerFiles('vendor/composer/autoload_files.php', false);
+        if ($generated !== $this->generatedEagerFiles('vendor/composer/autoload_static.php', true)) {
+            throw new SnapshotError('Generated Composer eager autoload maps disagree. Rebuild the Composer autoloader before exporting.');
+        }
+        foreach (array_diff($declared, $generated) as $path) {
+            throw new SnapshotError('A declared eager autoload file is missing from the generated Composer maps (path SHA-256 '
+                . hash('sha256', $path) . '). Rebuild the Composer autoloader before exporting.');
+        }
+    }
+
+    public function export(string $store, array $urls): void
+    {
+        foreach (self::REQUIRED as $path) {
+            $info = $this->inspect($path, true);
+            if (($info['mode'] & 0170000) !== 0100000) {
+                throw new SnapshotError('Run the exporter at the root of a complete installed Magento build.');
+            }
+        }
+        $configPath = 'app/etc/config.php';
+        $config = $this->inspect($configPath, true);
+        $probes = self::storefront($store, $urls);
+        $this->stage($configPath, SnapshotConfig::export($this->read($configPath, $config), $store), 0644);
+        foreach (array_unique([...self::REQUIRED, ...self::OPTIONAL, ...self::TREES]) as $path) {
+            if (str_starts_with($path, 'vendor/')) {
+                continue; // Required above and included by the vendor tree.
+            }
+            $this->walk($path, $this->inspect($path, in_array($path, self::REQUIRED, true)));
+        }
+        foreach (self::REQUIRED as $path) {
+            if ($this->stagedId($path) === null) {
+                throw new SnapshotError('A required Magento or Composer file was not staged. Use a stable, complete installed build.');
+            }
+        }
+        $this->checkComposer();
+        $receipt = ['version' => 2, 'storeCode' => $store, 'phpVersion' => PHP_VERSION, ...$probes];
+        $this->stage('magelens-snapshot.json', json_encode($receipt, JSON_THROW_ON_ERROR) . "\n", 0644);
+        $this->scan();
+        $this->archive($receipt);
+    }
+}
+
+function removeSnapshotStage(string $stage): void
+{
+    $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($stage, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+    foreach ($files as $file) {
+        $file->isDir() && !$file->isLink() ? @rmdir($file->getPathname()) : @unlink($file->getPathname());
+    }
+    @rmdir($stage);
+}
+
+function snapshotMain(array $arguments): void
+{
+    if (count($arguments) !== 7) {
+        throw new SnapshotError('Usage: php store-snapshot.php STORE_CODE /new/output-dir HOMEPAGE_URL PDP_URL PLP_URL /absolute/path/to/gitleaks');
+    }
+    [, $store, $destination, $home, $pdp, $plp, $scannerPath] = $arguments;
+    if (PHP_VERSION_ID < 80300 || PHP_VERSION_ID >= 80700 || !class_exists(ZipArchive::class)
+        || !class_exists(finfo::class) || !function_exists('curl_init') || !defined('CURLOPT_PROTOCOLS_STR')
+        || !function_exists('token_get_all') || !function_exists('proc_open')) {
+        throw new SnapshotError('Use PHP CLI 8.3–8.6 with curl, fileinfo, tokenizer, zip and proc_open enabled.');
+    }
+    $root = realpath(getcwd() ?: '');
+    $parent = realpath(dirname($destination));
+    $scanner = realpath($scannerPath);
+    if (!$root || $root === '/' || !SnapshotConfig::storeCode($store) || !$parent || !is_dir($parent)
+        || !str_starts_with($destination, '/') || StoreSnapshot::inside($parent, $root)
+        || !preg_match('/\A[A-Za-z0-9_-][A-Za-z0-9_.-]{0,100}\z/D', basename($destination))) {
+        throw new SnapshotError('Use a valid store code and a new absolute output directory outside the Magento root.');
+    }
+    if (!$scanner || !str_starts_with($scannerPath, '/') || !is_file($scanner) || !is_executable($scanner)
+        || StoreSnapshot::inside($scanner, $root)) {
+        throw new SnapshotError('Supply the absolute path to a trusted Gitleaks executable outside the Magento build.');
+    }
+    $output = rtrim($parent, '/') . '/' . basename($destination);
+    if (file_exists($output) || is_link($output)) {
+        throw new SnapshotError('The output directory already exists. Use a new directory.');
+    }
+    $stage = $parent . '/.magelens-snapshot-' . bin2hex(random_bytes(16));
+    umask(0077);
+    if (!mkdir($stage, 0700)) {
+        throw new SnapshotError('Cannot create private snapshot staging.');
+    }
+    $reserved = false;
+    try {
+        (new StoreSnapshot($root, $stage, $scanner))->export($store, ['homepage' => $home, 'pdp' => $pdp, 'plp' => $plp]);
+        $reserved = @mkdir($output, 0700);
+        if (!$reserved || !rename($stage . '/result', $output)) {
+            throw new SnapshotError('Cannot publish the snapshot to the new output directory.');
+        }
+        $reserved = false;
+    } finally {
+        if ($reserved) {
+            @rmdir($output);
+        }
+        removeSnapshotStage($stage);
+    }
+    fwrite(STDOUT, "Snapshot ready for local review. See manifest.json and snapshot.zip.sha256 in the output directory.\n");
+}
+
+ini_set('display_errors', '0');
+ini_set('log_errors', '0');
+try {
+    snapshotMain($argv);
+} catch (SnapshotError $error) {
+    fwrite(STDERR, $error->getMessage() . "\n");
+    exit(1);
+} catch (Throwable) {
+    fwrite(STDERR, "Snapshot failed while reading, scanning or packaging Magento. No export was published.\n");
+    exit(1);
+}
