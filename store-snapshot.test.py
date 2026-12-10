@@ -147,6 +147,11 @@ return array(
         return subprocess.run([PHP, str(COLLECTOR), mode, str(mapping), str(archive), *inputs, str(output)],
                               cwd=self.root, input=key, text=True, capture_output=True, timeout=60)
 
+    @staticmethod
+    def write_kit_manifest(bundle, snapshot):
+        digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        bundle.writestr('delivery/manifest.json', json.dumps({'sourceSnapshotSha256': digest}))
+
     def test_mask_preview_export_boot_and_restore(self):
         names, mapping = self.masking_inputs()
         module = 'app/code/Acmeline/Badge'
@@ -234,6 +239,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
 
         kit = self.root.parent / 'kit.zip'
         with zipfile.ZipFile(kit, 'w') as bundle:
+            self.write_kit_manifest(bundle, archive)
             bundle.writestr(f'tests/{lower}-badge.spec.mjs', f"import {{selector}} from './fixtures/{lower}.mjs';\n"
                             "if (!process.argv[2].includes(selector)) process.exit(1);\n")
             bundle.writestr(f'tests/fixtures/{lower}.mjs', f'export const selector = \'id="{lower}-badge"\';\n')
@@ -246,6 +252,85 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual((suite / 'tests/__snapshots__/Acmeline.snap').read_text(), 'ACMELINE badge\n')
         if shutil.which('node'):
             subprocess.run(['node', str(spec), original_page], check=True)
+
+    def test_masking_rejects_changes_to_format_extensions(self):
+        names, mapping = self.masking_inputs([['Less']])
+        self.put('app/code/Merchant/Badge/view/frontend/web/styles.LESS', '.less-badge { color: red; }\n')
+        self.blocked(self.mask_export(names, mapping), 'file extension')
+        self.assertFalse(mapping.exists())
+
+    def test_masking_keeps_composer_lock_fresh_and_restores_original_bytes(self):
+        names, mapping = self.masking_inputs()
+        composer = json.loads((self.root / 'composer.json').read_text())
+        composer.update(name='acmeline/storefront', description='Synthetic Magento build', license='proprietary',
+                        require={'magento/product-community-edition': '2.4.9', 'private/addon': '1.0.0'},
+                        config={'platform': {'php': '8.4.0'}})
+        lock = json.loads((self.root / 'composer.lock').read_text())
+        lock['packages-dev'] = []
+
+        def content_hash(package_name, policy):
+            payload = {'config': {'platform': {'php': '8.4.0'}}, 'name': package_name,
+                       'require': {'magento/product-community-edition': '2.4.9', 'private/addon': '1.0.0'}}
+            if policy is not None:
+                payload['config']['policy'] = policy
+            encoded = json.dumps(payload, separators=(',', ':')).replace('/', r'\/')
+            return hashlib.md5(encoded.encode(), usedforsecurity=False).hexdigest()
+
+        composer['config']['policy'] = {'advisories': {'block': True}}
+        original_composer = self.put('composer.json', json.dumps(composer, indent=2) + '\n')
+        for include_policy in (True, False):
+            with self.subTest(include_policy=include_policy):
+                policy = composer['config']['policy'] if include_policy else None
+                original_hash = content_hash(composer['name'], policy)
+                lock['packages'][1]['extra'] = {'content-hash': original_hash}
+                lock['content-hash'] = original_hash
+                original_lock = self.put('composer.lock', json.dumps(lock, indent=4) + '\n')
+                self.output = self.root.parent / f'export-{include_policy}'
+                recovery = mapping.with_name(f'recovery-{include_policy}.sealed')
+                result = self.mask_export(names, recovery)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                archive = self.output / 'snapshot.zip'
+                with zipfile.ZipFile(archive) as snapshot:
+                    masked_composer = json.loads(snapshot.read('composer.json'))
+                    masked_lock = json.loads(snapshot.read('composer.lock'))
+                    self.assertNotEqual(masked_composer['name'], composer['name'])
+                    self.assertEqual(masked_lock['content-hash'], content_hash(masked_composer['name'], policy))
+                    self.assertNotEqual(masked_lock['content-hash'], original_hash)
+                    self.assertEqual(masked_lock['packages'][1]['extra']['content-hash'], original_hash)
+                restored = self.root.parent / f'restored-{include_policy}'
+                result = self.restore('restore-snapshot', recovery, archive, restored)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((restored / 'composer.json').read_bytes(), original_composer.read_bytes())
+                self.assertEqual((restored / 'composer.lock').read_bytes(), original_lock.read_bytes())
+
+    def test_restore_kit_requires_matching_source_snapshot_digest(self):
+        names, mapping = self.masking_inputs()
+        self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
+        result = self.mask_export(names, mapping)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first = self.output.rename(self.root.parent / 'first-export') / 'snapshot.zip'
+        result = self.mask_export(names, self.root.parent / 'second.sealed', key='b2' * 32)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
+        second = self.output / 'snapshot.zip'
+        self.assertNotEqual(hashlib.sha256(first.read_bytes()).digest(), hashlib.sha256(second.read_bytes()).digest())
+
+        output = self.root.parent / 'restored-tests'
+        kit = self.root.parent / 'kit.zip'
+        for manifest, diagnostic in (
+            (None, 'source snapshot digest'),
+            ({'sourceSnapshotSha256': 'unknown'}, 'source snapshot digest'),
+            ({'sourceSnapshotSha256': hashlib.sha256(second.read_bytes()).hexdigest()}, 'does not match'),
+        ):
+            with self.subTest(manifest=manifest):
+                with zipfile.ZipFile(kit, 'w') as bundle:
+                    bundle.writestr(f'tests/{alias}.spec.js', f'const selector = "#{alias.lower()}-badge";\n')
+                    if manifest is not None:
+                        bundle.writestr('delivery/manifest.json', json.dumps(manifest))
+                result = self.restore('restore-kit', mapping, first, output, kit=kit)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertFalse(output.exists())
 
     def test_masking_rejects_overlaps_alias_collisions_and_unsupported_references(self):
         path = 'app/code/Acmeline/Badge/view/frontend/web'
@@ -346,6 +431,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertFalse(restored.exists())
         kit = self.root.parent / 'kit.zip'
         with zipfile.ZipFile(kit, 'w') as bundle:
+            self.write_kit_manifest(bundle, archive)
             bundle.writestr('valid/Avrzmilt.spec.js', '// Avrzmilt\n')
             bundle.writestr('../outside.js', '// Avrzmilt\n')
         result = self.restore('restore-kit', mapping, archive, restored, kit=kit)

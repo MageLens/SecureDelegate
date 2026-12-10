@@ -649,13 +649,22 @@ REGEX;
         }
         $masked = new self($this->root, $maskedWork, $this->scanner, $this->recoveryKey);
         $paths = new SnapshotPortablePaths();
+        $composer = $this->stagedBytes('composer.json');
         foreach ($this->entries as $id => $entry) {
             $original = $this->work . '/payload/' . $id;
             $bytes = file_get_contents($original);
             if ($bytes === false) {
                 throw new SnapshotError('Cannot read staged snapshot bytes for masking.');
             }
-            [$path, $bytes] = $names->mask($entry['path'], $bytes);
+            if ($entry['path'] === 'composer.lock') {
+                $maskedComposer = $masked->stagedBytes('composer.json');
+                if ($maskedComposer === null) {
+                    throw new SnapshotError('The masking rules change a required snapshot path.');
+                }
+                [$path, $bytes] = $names->maskComposerLock($bytes, $composer, $maskedComposer);
+            } else {
+                [$path, $bytes] = $names->mask($entry['path'], $bytes);
+            }
             if ($entry['path'] === 'magelens-snapshot.json') {
                 $maskedReceipt = self::checkedMaskedReceipt($receipt, $bytes);
                 $bytes = json_encode($maskedReceipt, JSON_THROW_ON_ERROR) . "\n";

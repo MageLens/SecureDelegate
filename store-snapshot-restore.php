@@ -10,6 +10,7 @@ final class SnapshotRestore
     private const MAX_ENTRIES = 150_000;
     private const MAX_FILE = 24_000_000;
     private const MAX_BYTES = 2_000_000_000;
+    private const KIT_MANIFEST = 'delivery/manifest.json';
 
     public static function run(array $arguments): void
     {
@@ -66,7 +67,7 @@ final class SnapshotRestore
             if (!mkdir($result, 0700)) {
                 throw new SnapshotError('Cannot create private restore staging.');
             }
-            self::unpack($copy, $names, $result);
+            self::unpack($copy, $names, $result, $kit ? $digest : null);
             publishSnapshotDirectory($result, $output);
         } finally {
             removeSnapshotStage($stage);
@@ -74,7 +75,24 @@ final class SnapshotRestore
         fwrite(STDOUT, "Restored files are ready for inspection in the new output directory.\n");
     }
 
-    private static function unpack(string $archive, SnapshotNames $names, string $result): void
+    private static function verifyKitSource(ZipArchive $zip, string $digest): void
+    {
+        $entry = $zip->statName(self::KIT_MANIFEST);
+        $bytes = $entry && $entry['size'] > 0 && $entry['size'] <= self::MAX_FILE
+            && ($entry['encryption_method'] ?? 0) === 0
+            ? $zip->getFromIndex($entry['index'], $entry['size'] + 1) : false;
+        $manifest = $bytes !== false && strlen($bytes) === $entry['size']
+            ? json_decode($bytes, true, 128) : null;
+        $source = $manifest['sourceSnapshotSha256'] ?? null;
+        if (!is_string($source) || !preg_match('/\A[0-9a-f]{64}\z/D', $source)) {
+            throw new SnapshotError('The generated kit must record its source snapshot digest in delivery/manifest.json.');
+        }
+        if (!hash_equals($digest, $source)) {
+            throw new SnapshotError('The generated kit source snapshot digest does not match the authenticated recovery mapping.');
+        }
+    }
+
+    private static function unpack(string $archive, SnapshotNames $names, string $result, ?string $kitDigest): void
     {
         $zip = new ZipArchive();
         if ($zip->open($archive, ZipArchive::RDONLY | ZipArchive::CHECKCONS) !== true) {
@@ -83,6 +101,9 @@ final class SnapshotRestore
         try {
             if ($zip->numFiles < 1 || $zip->numFiles > self::MAX_ENTRIES) {
                 throw new SnapshotError('The reviewed ZIP exceeds the supported bounds or is empty.');
+            }
+            if ($kitDigest !== null) {
+                self::verifyKitSource($zip, $kitDigest);
             }
             $inputPaths = new SnapshotPortablePaths();
             $outputPaths = new SnapshotPortablePaths();
@@ -111,7 +132,7 @@ final class SnapshotRestore
                     || hash('crc32b', $bytes) !== sprintf('%08x', $entry['crc'])) {
                     throw new SnapshotError('The reviewed ZIP contains an inconsistent entry.');
                 }
-                [$path, $bytes] = $names->restore($path, $bytes);
+                [$path, $bytes] = $names->restore($path, $bytes, $kitDigest === null);
                 $outputPaths->add($path, $directory);
                 $target = $result . '/' . $path;
                 $parent = $directory ? $target : dirname($target);

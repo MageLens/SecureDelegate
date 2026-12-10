@@ -12,6 +12,7 @@ final class SnapshotNames
         'graphqls', 'ini', 'conf', 'properties', 'feature', 'snap', 'sh'];
     private const MAPPING_LIMIT = 65536;
     private const HEADER = "SecureDelegate name mapping v1\n";
+    private const HASH_PLACEHOLDER = '00000000000000000000000000000000';
 
     private array $forward = [];
     private array $reverse = [];
@@ -19,6 +20,7 @@ final class SnapshotNames
     private array $counts = [];
     private string $originals;
     private string $aliases;
+    private ?string $originalComposerHash = null;
 
     public function __construct(private array $rules)
     {
@@ -152,7 +154,8 @@ final class SnapshotNames
     public function seal(string $path, string $key, string $digest): void
     {
         $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
-        $body = json_encode(['version' => 1, 'snapshotSha256' => $digest, 'rules' => $this->rules], JSON_THROW_ON_ERROR);
+        $body = json_encode(['version' => 1, 'snapshotSha256' => $digest, 'rules' => $this->rules,
+            'composerLockContentHash' => $this->originalComposerHash], JSON_THROW_ON_ERROR);
         $bytes = self::HEADER . $nonce . sodium_crypto_secretbox($body, $nonce, $key);
         sodium_memzero($body);
         if (strlen($bytes) > self::MAPPING_LIMIT) {
@@ -191,11 +194,15 @@ final class SnapshotNames
         }
         $data = json_decode($plain, true, 16);
         sodium_memzero($plain);
+        $composerHash = $data['composerLockContentHash'] ?? null;
         if (($data['version'] ?? null) !== 1 || !is_array($data['rules'] ?? null)
-            || !is_string($data['snapshotSha256'] ?? null) || !preg_match('/\A[0-9a-f]{64}\z/D', $data['snapshotSha256'])) {
+            || !is_string($data['snapshotSha256'] ?? null) || !preg_match('/\A[0-9a-f]{64}\z/D', $data['snapshotSha256'])
+            || ($composerHash !== null && (!is_string($composerHash) || !preg_match('/\A[0-9a-f]{32}\z/D', $composerHash)))) {
             throw new SnapshotError('The authenticated recovery file has an unsupported format.');
         }
-        return [new self($data['rules']), $data['snapshotSha256']];
+        $names = new self($data['rules']);
+        $names->originalComposerHash = $composerHash;
+        return [$names, $data['snapshotSha256']];
     }
 
     private static function decodedMatch(string $pattern, string $value): bool
@@ -282,12 +289,35 @@ final class SnapshotNames
 
     public function mask(string $path, string $bytes): array
     {
-        return [$this->substitute($path, $path, true, false), $this->substitute($bytes, $path, false, false)];
+        $maskedPath = $this->substitute($path, $path, true, false);
+        if (pathinfo($path, PATHINFO_EXTENSION) !== pathinfo($maskedPath, PATHINFO_EXTENSION)) {
+            throw new SnapshotError('A masking rule would change a file extension (path SHA-256 ' . hash('sha256', $path) . ').');
+        }
+        return [$maskedPath, $this->substitute($bytes, $path, false, false)];
     }
 
-    public function restore(string $path, string $bytes): array
+    public function maskComposerLock(string $bytes, string $composer, string $maskedComposer): array
     {
-        return [$this->substitute($path, $path, true, true), $this->substitute($bytes, $path, false, true)];
+        $originalHash = SnapshotComposerLock::readHash($bytes);
+        if ($originalHash === null) {
+            return $this->mask('composer.lock', $bytes);
+        }
+        // A digest is protocol data. Keep it out of the name substitution in both directions.
+        [$path, $masked] = $this->mask('composer.lock', SnapshotComposerLock::replaceHash($bytes, self::HASH_PLACEHOLDER));
+        $this->originalComposerHash = $originalHash;
+        $hash = SnapshotComposerLock::maskedHash($composer, $maskedComposer, $originalHash);
+        return [$path, SnapshotComposerLock::replaceHash($masked, $hash)];
+    }
+
+    public function restore(string $path, string $bytes, bool $snapshot): array
+    {
+        $composerLock = $snapshot && $path === 'composer.lock' && $this->originalComposerHash !== null;
+        if ($composerLock) {
+            $bytes = SnapshotComposerLock::replaceHash($bytes, self::HASH_PLACEHOLDER);
+        }
+        $restored = $this->substitute($bytes, $path, false, true);
+        return [$this->substitute($path, $path, true, true),
+            $composerLock ? SnapshotComposerLock::replaceHash($restored, $this->originalComposerHash) : $restored];
     }
 
     public function preview(): void
@@ -296,6 +326,74 @@ final class SnapshotNames
             fwrite(STDOUT, sprintf("Rule %d → %s (%d path and %d content occurrences)\n",
                 $index + 1, $counts['alias'], $counts['paths'], $counts['contents']));
         }
+    }
+}
+
+final class SnapshotComposerLock
+{
+    public static function readHash(string $lock): ?string
+    {
+        $data = json_decode($lock, true, 128, JSON_THROW_ON_ERROR);
+        if (!array_key_exists('content-hash', $data)) {
+            return null;
+        }
+        $hash = $data['content-hash'];
+        if (!is_string($hash) || !preg_match('/\A[0-9a-f]{32}\z/D', $hash)) {
+            throw new SnapshotError('The Composer lock content hash is invalid.');
+        }
+        return $hash;
+    }
+
+    public static function replaceHash(string $lock, string $hash): string
+    {
+        $old = self::readHash($lock);
+        $tokens = <<<'REGEX'
+~"(?:[^"\\]++|\\.)*"|[{}\[\]]~s
+REGEX;
+        $depth = 0;
+        $offset = 0;
+        while (preg_match($tokens, $lock, $match, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            [$token, $position] = $match[0];
+            $offset = $position + strlen($token);
+            if ($token === '{' || $token === '[') {
+                $depth++;
+            } elseif ($token === '}' || $token === ']') {
+                $depth--;
+            } elseif ($depth === 1 && $token === '"content-hash"'
+                && preg_match('/\G\s*:\s*"\K[0-9a-f]{32}(?=")/', $lock, $value, PREG_OFFSET_CAPTURE, $offset)
+                && $value[0][0] === $old) {
+                $updated = substr_replace($lock, $hash, $value[0][1], 32);
+                if (self::readHash($updated) === $hash) {
+                    return $updated;
+                }
+                break;
+            }
+        }
+        throw new SnapshotError('Cannot update the top-level Composer lock content hash.');
+    }
+
+    private static function hashManifest(array $manifest, bool $includePolicy): string
+    {
+        // Match Composer's lock input fields, top-level sorting and default JSON encoding.
+        $fields = ['name', 'version', 'require', 'require-dev', 'conflict', 'replace', 'provide',
+            'minimum-stability', 'prefer-stable', 'repositories', 'extra'];
+        $content = array_intersect_key($manifest, array_fill_keys($fields, true));
+        foreach ($includePolicy ? ['platform', 'policy'] : ['platform'] as $setting) {
+            if (isset($manifest['config'][$setting])) {
+                $content['config'][$setting] = $manifest['config'][$setting];
+            }
+        }
+        ksort($content);
+        return md5(json_encode($content, JSON_THROW_ON_ERROR));
+    }
+
+    public static function maskedHash(string $composer, string $maskedComposer, string $originalHash): string
+    {
+        $original = json_decode($composer, true, 128, JSON_THROW_ON_ERROR);
+        $masked = json_decode($maskedComposer, true, 128, JSON_THROW_ON_ERROR);
+        // Older Composer releases omit config.policy. The original lock identifies the calculation used.
+        $includePolicy = !isset($original['config']['policy']) || self::hashManifest($original, false) !== $originalHash;
+        return self::hashManifest($masked, $includePolicy);
     }
 }
 
