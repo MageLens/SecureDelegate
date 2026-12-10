@@ -302,22 +302,31 @@ final class SnapshotNames
         if ($originalHash === null) {
             return $this->mask('composer.lock', $bytes);
         }
+        $hash = SnapshotComposerLock::maskedHash($composer, $maskedComposer, $originalHash);
         // A digest is protocol data. Keep it out of the name substitution in both directions.
         [$path, $masked] = $this->mask('composer.lock', SnapshotComposerLock::replaceHash($bytes, self::HASH_PLACEHOLDER));
         $this->originalComposerHash = $originalHash;
-        $hash = SnapshotComposerLock::maskedHash($composer, $maskedComposer, $originalHash);
         return [$path, SnapshotComposerLock::replaceHash($masked, $hash)];
     }
 
-    public function restore(string $path, string $bytes, bool $snapshot): array
+    public function restoreComposerLock(string $path, string $bytes, ?string $maskedComposer): array
     {
-        $composerLock = $snapshot && $path === 'composer.lock' && $this->originalComposerHash !== null;
-        if ($composerLock) {
-            $bytes = SnapshotComposerLock::replaceHash($bytes, self::HASH_PLACEHOLDER);
+        if ($this->originalComposerHash === null) {
+            return $this->restore($path, $bytes);
         }
-        $restored = $this->substitute($bytes, $path, false, true);
-        return [$this->substitute($path, $path, true, true),
-            $composerLock ? SnapshotComposerLock::replaceHash($restored, $this->originalComposerHash) : $restored];
+        if ($maskedComposer !== null) {
+            $hash = SnapshotComposerLock::readHash($bytes);
+            if ($hash === null || SnapshotComposerLock::hashIncludesPolicy($maskedComposer, $hash) === null) {
+                throw new SnapshotError('The generated kit contains a stale Composer lock. Supply the reviewed source pair.');
+            }
+        }
+        [$path, $restored] = $this->restore($path, SnapshotComposerLock::replaceHash($bytes, self::HASH_PLACEHOLDER));
+        return [$path, SnapshotComposerLock::replaceHash($restored, $this->originalComposerHash)];
+    }
+
+    public function restore(string $path, string $bytes): array
+    {
+        return [$this->substitute($path, $path, true, true), $this->substitute($bytes, $path, false, true)];
     }
 
     public function restoreKitMetadata(mixed $value, string $path): mixed
@@ -405,13 +414,26 @@ REGEX;
         return md5(json_encode($content, JSON_THROW_ON_ERROR));
     }
 
+    public static function hashIncludesPolicy(string $composer, string $hash): ?bool
+    {
+        $manifest = json_decode($composer, true, 128, JSON_THROW_ON_ERROR);
+        if (hash_equals(self::hashManifest($manifest, true), $hash)) {
+            return true;
+        }
+        // Older Composer releases omit config.policy.
+        if (isset($manifest['config']['policy']) && hash_equals(self::hashManifest($manifest, false), $hash)) {
+            return false;
+        }
+        return null;
+    }
+
     public static function maskedHash(string $composer, string $maskedComposer, string $originalHash): string
     {
-        $original = json_decode($composer, true, 128, JSON_THROW_ON_ERROR);
-        $masked = json_decode($maskedComposer, true, 128, JSON_THROW_ON_ERROR);
-        // Older Composer releases omit config.policy. The original lock identifies the calculation used.
-        $includePolicy = !isset($original['config']['policy']) || self::hashManifest($original, false) !== $originalHash;
-        return self::hashManifest($masked, $includePolicy);
+        $includePolicy = self::hashIncludesPolicy($composer, $originalHash);
+        if ($includePolicy === null) {
+            throw new SnapshotError('The source has a stale Composer lock. Use an installed build with an up-to-date composer.lock.');
+        }
+        return self::hashManifest(json_decode($maskedComposer, true, 128, JSON_THROW_ON_ERROR), $includePolicy);
     }
 }
 

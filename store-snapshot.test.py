@@ -291,8 +291,10 @@ echo Acmeline\Badge\Block\Acmeline::html();
                 self.assertEqual(result.returncode, 0, result.stderr)
                 archive = self.output / 'snapshot.zip'
                 with zipfile.ZipFile(archive) as snapshot:
-                    masked_composer = json.loads(snapshot.read('composer.json'))
-                    masked_lock = json.loads(snapshot.read('composer.lock'))
+                    composer_bytes = snapshot.read('composer.json')
+                    lock_bytes = snapshot.read('composer.lock')
+                    masked_composer = json.loads(composer_bytes)
+                    masked_lock = json.loads(lock_bytes)
                     self.assertNotEqual(masked_composer['name'], composer['name'])
                     self.assertEqual(masked_lock['content-hash'], content_hash(masked_composer['name'], policy))
                     self.assertNotEqual(masked_lock['content-hash'], original_hash)
@@ -302,6 +304,62 @@ echo Acmeline\Badge\Block\Acmeline::html();
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((restored / 'composer.json').read_bytes(), original_composer.read_bytes())
                 self.assertEqual((restored / 'composer.lock').read_bytes(), original_lock.read_bytes())
+
+                def write_kit(kit, store_lock):
+                    files = {'src/composer.json': composer_bytes, 'src/composer.lock': store_lock,
+                             'composer.lock': lock_bytes}
+                    digests = {path: hashlib.sha256(body).hexdigest() for path, body in files.items()}
+                    inventory = json.dumps({path: [0o644, digest] for path, digest in digests.items()}).encode()
+                    with zipfile.ZipFile(kit, 'w') as bundle:
+                        bundle.writestr('magelens/manifest.json', json.dumps({
+                            'sourceSnapshotSha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+                            'payloadDigest': hashlib.sha256(inventory).hexdigest(),
+                            'files': {path: digest for path, digest in digests.items() if path.startswith('src/')},
+                        }))
+                        bundle.writestr('magelens/files.json', inventory)
+                        for path, body in files.items():
+                            bundle.writestr(path, body)
+
+                kit = self.root.parent / f'kit-{include_policy}.zip'
+                write_kit(kit, lock_bytes)
+                restored_kit = self.root.parent / f'restored-kit-{include_policy}'
+                result = self.restore('restore-kit', recovery, archive, restored_kit, kit=kit)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((restored_kit / 'src/composer.json').read_bytes(), original_composer.read_bytes())
+                self.assertEqual((restored_kit / 'src/composer.lock').read_bytes(), original_lock.read_bytes())
+                self.assertEqual(json.loads((restored_kit / 'composer.lock').read_bytes())['content-hash'],
+                                 masked_lock['content-hash'])
+                manifest = json.loads((restored_kit / 'magelens/manifest.json').read_bytes())
+                index = json.loads((restored_kit / 'magelens/files.json').read_bytes())
+                for path in ('src/composer.json', 'src/composer.lock'):
+                    digest = hashlib.sha256((restored_kit / path).read_bytes()).hexdigest()
+                    self.assertEqual(manifest['files'][path], digest)
+                    self.assertEqual(index[path][1], digest)
+
+                stale_lock = json.dumps({**masked_lock, 'content-hash': original_hash}).encode()
+                write_kit(kit, stale_lock)
+                rejected = self.root.parent / f'rejected-kit-{include_policy}'
+                result = self.restore('restore-kit', recovery, archive, rejected, kit=kit)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('stale Composer lock', result.stderr)
+                self.assertFalse(rejected.exists())
+
+    def test_masking_rejects_an_existing_stale_composer_lock(self):
+        names, mapping = self.masking_inputs()
+        composer = json.loads((self.root / 'composer.json').read_text())
+        composer.update(name='acmeline/storefront', require={'private/addon': '1.0.0'})
+        original_inputs = {key: composer[key] for key in ('name', 'require')}
+        encoded = json.dumps(original_inputs, separators=(',', ':')).replace('/', r'\/')
+        lock = json.loads((self.root / 'composer.lock').read_text())
+        lock['content-hash'] = hashlib.md5(encoded.encode(), usedforsecurity=False).hexdigest()
+        original_lock = self.put('composer.lock', json.dumps(lock))
+        composer['require']['private/addon'] = '^1.0'
+        self.put('composer.json', json.dumps(composer))
+
+        self.blocked(self.run_export(extra=('--preview-names', str(names)), key='a1' * 32), 'stale Composer lock')
+        self.blocked(self.mask_export(names, mapping), 'stale Composer lock')
+        self.assertFalse(mapping.exists())
+        self.assertEqual(json.loads(original_lock.read_text()), lock)
 
     def test_restore_kit_requires_matching_source_snapshot_digest(self):
         names, mapping = self.masking_inputs()
@@ -459,13 +517,18 @@ echo Acmeline\Badge\Block\Acmeline::html();
         old_body = b'// original spec\n'
         index = json.dumps({path: [0o644, hashlib.sha256(old_body).hexdigest()]})
         index_digest = hashlib.sha256(index.encode()).hexdigest()
-        output = self.root.parent / 'restored'
-        for digest, entries, diagnostic in (
+        cases = (
             ('0' * 64, {path: old_body}, 'inventory differs from its manifest'),
             (index_digest, {path: b'// changed spec\n'}, 'file that differs from its recorded inventory'),
             (index_digest, {}, 'missing a file from its recorded inventory'),
-        ):
-            with self.subTest(diagnostic=diagnostic):
+            (index_digest, {path: old_body, 'playwright/e2e/extra.spec.js': b'// unlisted spec\n'},
+             'unlisted file'),
+            (index_digest, {path: old_body, 'playwright/support/helper.js': b'// unlisted helper\n'},
+             'unlisted file'),
+        )
+        for number, (digest, entries, diagnostic) in enumerate(cases, 1):
+            with self.subTest(diagnostic=diagnostic, entries=list(entries)):
+                output = self.root.parent / f'restored-{number}'
                 kit = self.root.parent / 'kit.zip'
                 with zipfile.ZipFile(kit, 'w') as bundle:
                     bundle.writestr('magelens/manifest.json', json.dumps({

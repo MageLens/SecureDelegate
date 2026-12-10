@@ -124,6 +124,7 @@ final class SnapshotRestore
                 throw new SnapshotError('The reviewed ZIP exceeds the supported bounds or is empty.');
             }
             $kit = $kitDigest === null ? null : self::readKit($zip, $kitDigest);
+            $lockPath = $kit === null ? 'composer.lock' : 'src/composer.lock';
             $inputPaths = new SnapshotPortablePaths();
             $outputPaths = new SnapshotPortablePaths();
             $kit?->reservePaths($outputPaths);
@@ -150,21 +151,24 @@ final class SnapshotRestore
                 $bytes = self::readEntry($zip, $entry, $directory);
                 $originalPath = $path;
                 $originalBytes = $bytes;
-                if (!$kit?->preserves($path)) {
-                    [$path, $bytes] = $names->restore($path, $bytes, $kit === null);
+                if (!$kit?->preserves($path, $directory)) {
+                    $applicationLock = !$directory && $path === $lockPath;
+                    $composer = $applicationLock && $kit !== null ? self::readKitFile($zip, 'src/composer.json') : null;
+                    [$path, $bytes] = $applicationLock && ($kit === null || $composer !== null)
+                        ? $names->restoreComposerLock($path, $bytes, $composer) : $names->restore($path, $bytes);
                 }
                 $outputPaths->add($path, $directory);
+                $mode = $os === ZipArchive::OPSYS_UNIX && ($attributes & (0111 << 16)) ? 0700 : 0600;
+                if (!$directory) {
+                    $kit?->record($originalPath, $originalBytes, $path, $bytes, $mode);
+                }
                 $target = $result . '/' . $path;
                 $parent = $directory ? $target : dirname($target);
                 if (!is_dir($parent) && !mkdir($parent, 0700, true)) {
                     throw new SnapshotError('Cannot create a restored directory.');
                 }
-                if (!$directory) {
-                    $mode = $os === ZipArchive::OPSYS_UNIX && ($attributes & (0111 << 16)) ? 0700 : 0600;
-                    if (file_put_contents($target, $bytes) !== strlen($bytes) || !chmod($target, $mode)) {
-                        throw new SnapshotError('Cannot write a restored file.');
-                    }
-                    $kit?->record($originalPath, $originalBytes, $path, $bytes, $mode);
+                if (!$directory && (file_put_contents($target, $bytes) !== strlen($bytes) || !chmod($target, $mode))) {
+                    throw new SnapshotError('Cannot write a restored file.');
                 }
             }
             $kit?->finish($result, $names);
@@ -198,32 +202,33 @@ final class SnapshotRestoredKit
 
     private static function isOriginalReport(string $path): bool
     {
-        return $path === 'verified-report' || str_starts_with($path, 'verified-report/')
-            || $path === 'execution-report' || str_starts_with($path, 'execution-report/')
-            || $path === 'coverage' || str_starts_with($path, 'coverage/');
+        return str_starts_with($path, 'verified-report/') || str_starts_with($path, 'execution-report/')
+            || str_starts_with($path, 'coverage/');
     }
 
-    public function preserves(string $path): bool
+    public function preserves(string $path, bool $directory): bool
     {
-        return self::isOriginalReport($path) || $path === $this->folder
+        return self::isOriginalReport($directory ? "$path/" : $path) || $path === $this->folder
             || in_array($path, ["{$this->folder}/manifest.json", "{$this->folder}/files.json",
                 "{$this->folder}/case-map.json", "{$this->folder}/shard-plan.json"], true);
     }
 
     public function record(string $original, string $originalBytes, string $path, string $bytes, int $mode): void
     {
-        if ($this->originalIndex === null) {
-            if ($original === "{$this->folder}/manifest.json" || self::isOriginalReport($original)) {
+        $metadata = $original === "{$this->folder}/manifest.json" || $original === "{$this->folder}/files.json";
+        if ($this->originalIndex === null || !property_exists($this->originalIndex, $original)) {
+            if ($metadata || self::isOriginalReport($original)) {
                 return;
             }
-        } elseif (!property_exists($this->originalIndex, $original)) {
-            return;
+            if ($this->originalIndex !== null) {
+                throw new SnapshotError('The generated kit contains an unlisted file outside its recorded inventory.');
+            }
         } else {
             $entry = $this->originalIndex->{$original};
             if (!is_array($entry) || !array_is_list($entry) || count($entry) !== 2
                 || !is_int($entry[0]) || !is_string($entry[1]) || (bool) ($entry[0] & 0111) !== (bool) ($mode & 0111)
                 || !hash_equals(hash('sha256', $originalBytes), $entry[1])
-                || in_array($original, ["{$this->folder}/manifest.json", "{$this->folder}/files.json"], true)) {
+                || $metadata) {
                 throw new SnapshotError('The generated kit contains a file that differs from its recorded inventory.');
             }
         }
@@ -318,7 +323,7 @@ final class SnapshotRestoredKit
             $files = new stdClass();
             foreach ($this->manifest->files as $path => $digest) {
                 $this->checkOriginalDigest((string) $path, $digest);
-                [$restored] = $names->restore((string) $path, '', false);
+                [$restored] = $names->restore((string) $path, '');
                 $files->{$restored} = $this->localDigest($restored);
             }
             $this->manifest->files = $files;
