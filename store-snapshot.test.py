@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -112,10 +114,10 @@ return array(
         target.write_text(text)
         return target
 
-    def run_export(self, urls=None, scanner=None, store='default'):
+    def run_export(self, urls=None, scanner=None, store='default', extra=(), key=None):
         return subprocess.run([PHP, str(COLLECTOR), store, str(self.output),
-                               *(urls or self.urls()), scanner or SCANNER], cwd=self.root,
-                              text=True, capture_output=True, timeout=60)
+                               *(urls or self.urls()), scanner or SCANNER, *extra], cwd=self.root,
+                              input=key, text=True, capture_output=True, timeout=60)
 
     def urls(self):
         return [f'http://127.0.0.1:{self.server.server_port}{path}' for path in self.server.pages]
@@ -126,6 +128,230 @@ return array(
         self.assertNotIn(CANARY, result.stdout + result.stderr)
         self.assertFalse(self.output.exists())
         self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
+
+    def masking_inputs(self, rules=None):
+        names = self.root.parent / 'names.json'
+        names.write_text(json.dumps(rules if rules is not None else [['Acmeline']]))
+        return names, self.root.parent / 'recovery.sealed'
+
+    def preview_mask(self, names, key='a1' * 32):
+        result = self.run_export(extra=('--preview-names', str(names)), key=key)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout, re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
+
+    def mask_export(self, names, mapping, key='a1' * 32, **kwargs):
+        return self.run_export(extra=('--mask-names', str(names), str(mapping)), key=key, **kwargs)
+
+    def restore(self, mode, mapping, archive, output, kit=None, key='a1' * 32):
+        inputs = [str(kit)] if kit is not None else []
+        return subprocess.run([PHP, str(COLLECTOR), mode, str(mapping), str(archive), *inputs, str(output)],
+                              cwd=self.root, input=key, text=True, capture_output=True, timeout=60)
+
+    def test_mask_preview_export_boot_and_restore(self):
+        names, mapping = self.masking_inputs()
+        module = 'app/code/Acmeline/Badge'
+        self.put(f'{module}/Block/Acmeline.php', r"""<?php
+namespace Acmeline\Badge\Block;
+final class Acmeline
+{
+    public static function html(): string
+    {
+        return '<h1 id="acmeline-badge" data-owner="ACMELINE">Acmeline</h1>';
+    }
+}
+""")
+        self.put(f'{module}/etc/module.xml', '<module name="Acmeline_Badge"/>')
+        self.put(f'{module}/view/frontend/layout/acmeline_badge.xml',
+                 r'<block class="Acmeline\Badge\Block\Acmeline" name="acmeline.badge"/>')
+        config = self.root / 'app/etc/config.php'
+        config.write_text(config.read_text().replace('Merchant_Addon', 'Acmeline_Badge'))
+        for path in ('composer.lock', 'vendor/composer/installed.json', 'vendor/composer/autoload_files.php',
+                     'vendor/composer/autoload_static.php'):
+            file = self.root / path
+            file.write_text(file.read_text().replace('private/addon', 'acmeline/addon'))
+        (self.root / 'vendor/private').rename(self.root / 'vendor/acmeline')
+        self.put('vendor/composer/autoload_psr4.php', r"""<?php
+return ['Acmeline\\Badge\\' => [__DIR__ . '/../../app/code/Acmeline/Badge']];
+""")
+        self.put('vendor/acmeline/addon/registration.php', '<?php return "Acmeline";\n')
+        self.put('pub/index.php', r"""<?php
+$root = dirname(__DIR__);
+$config = require $root . '/app/etc/config.php';
+if (empty($config['modules']['Acmeline_Badge'])) {
+    exit(2);
+}
+foreach (require $root . '/vendor/composer/autoload_files.php' as $file) {
+    require $file;
+}
+spl_autoload_register(static function ($class) use ($root) {
+    foreach (require $root . '/vendor/composer/autoload_psr4.php' as $prefix => [$directory]) {
+        if (str_starts_with($class, $prefix)) {
+            require $directory . '/' . str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
+        }
+    }
+});
+echo Acmeline\Badge\Block\Acmeline::html();
+""")
+        preview, alias = self.preview_mask(names)
+        lower = alias.lower()
+        self.assertNotIn('acmeline', preview.lower())
+        self.assertEqual((len(alias), alias[0]), (len('Acmeline'), 'A'))
+        self.assertFalse(self.output.exists())
+        self.assertFalse(mapping.exists())
+
+        result = self.mask_export(names, mapping)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(alias, result.stdout)
+        self.assertNotIn('acmeline', (result.stdout + result.stderr).lower())
+        self.assertEqual(mapping.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(b'Acmeline', mapping.read_bytes())
+        archive = self.output / 'snapshot.zip'
+        manifest = self.output / 'manifest.json'
+        self.assertNotIn('acmeline', manifest.read_text().lower())
+        self.assertEqual(sorted(path.name for path in self.output.iterdir()),
+                         ['manifest.json', 'snapshot.zip', 'snapshot.zip.sha256'])
+        masked = self.root.parent / 'masked-shop'
+        with zipfile.ZipFile(archive) as snapshot:
+            for path in snapshot.namelist():
+                self.assertNotIn('acmeline', path.lower())
+                self.assertNotIn(b'acmeline', snapshot.read(path).lower())
+            self.assertIn(f'app/code/{alias}/Badge/Block/{alias}.php', snapshot.namelist())
+            self.assertIn(f'vendor/{lower}/addon/registration.php', snapshot.namelist())
+            snapshot.extractall(masked)
+        boot = subprocess.run([PHP, str(masked / 'pub/index.php')], cwd=masked, text=True, capture_output=True)
+        self.assertEqual(boot.returncode, 0, boot.stderr)
+        self.assertIn(f'<h1 id="{lower}-badge" data-owner="{alias.upper()}">{alias}</h1>', boot.stdout)
+
+        restored = self.root.parent / 'restored-shop'
+        result = self.restore('restore-snapshot', mapping, archive, restored)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in (f'{module}/Block/Acmeline.php', f'{module}/etc/module.xml', 'pub/index.php',
+                     'vendor/acmeline/addon/registration.php', 'vendor/composer/autoload_psr4.php'):
+            self.assertEqual((restored / path).read_bytes(), (self.root / path).read_bytes(), path)
+        original_page = subprocess.check_output([PHP, str(self.root / 'pub/index.php')], cwd=self.root, text=True)
+        self.assertEqual(subprocess.check_output([PHP, str(restored / 'pub/index.php')], cwd=restored, text=True),
+                         original_page)
+
+        kit = self.root.parent / 'kit.zip'
+        with zipfile.ZipFile(kit, 'w') as bundle:
+            bundle.writestr(f'tests/{lower}-badge.spec.mjs', f"import {{selector}} from './fixtures/{lower}.mjs';\n"
+                            "if (!process.argv[2].includes(selector)) process.exit(1);\n")
+            bundle.writestr(f'tests/fixtures/{lower}.mjs', f'export const selector = \'id="{lower}-badge"\';\n')
+            bundle.writestr(f'tests/__snapshots__/{alias}.snap', f'{alias.upper()} badge\n')
+        suite = self.root.parent / 'restored-kit'
+        result = self.restore('restore-kit', mapping, archive, suite, kit=kit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        spec = suite / 'tests/acmeline-badge.spec.mjs'
+        self.assertIn('./fixtures/acmeline.mjs', spec.read_text())
+        self.assertEqual((suite / 'tests/__snapshots__/Acmeline.snap').read_text(), 'ACMELINE badge\n')
+        if shutil.which('node'):
+            subprocess.run(['node', str(spec), original_page], check=True)
+
+    def test_masking_rejects_overlaps_alias_collisions_and_unsupported_references(self):
+        path = 'app/code/Acmeline/Badge/view/frontend/web'
+        self.put(f'{path}/badge.js', 'export const selector = "#acmeline-badge";\n')
+        names, mapping = self.masking_inputs([['Acmeline'], ['Acmel']])
+        self.blocked(self.mask_export(names, mapping), 'overlap')
+        # These two four-letter names derive the same alias with the fixture key.
+        names, mapping = self.masking_inputs([['Aaga'], ['Aagc']])
+        self.blocked(self.mask_export(names, mapping), 'alias collision')
+        names, mapping = self.masking_inputs()
+        _, alias = self.preview_mask(names)
+        collision = self.put(f'{path}/{alias}.js', 'export {};\n')
+        self.blocked(self.mask_export(names, mapping), 'alias already occurs')
+        collision.unlink()
+        residue = self.put(f'{path}/shop.dat', 'This contains Acmeline in an unsupported file.\n')
+        self.blocked(self.mask_export(names, mapping), 'unsupported')
+        residue.unlink()
+        encoded = self.put(f'{path}/encoded.js', r'export const name = "\u0041cmeline";')
+        self.blocked(self.mask_export(names, mapping), 'encoded')
+        encoded.unlink()
+        odd_case = self.put(f'{path}/case.xml', '<badge name="AcmeLine"/>')
+        self.blocked(self.mask_export(names, mapping), 'case variant')
+        odd_case.unlink()
+        self.put(f'{path}/extension.js', 'const api_secret = "Acmeline";\n')
+        self.blocked(self.mask_export(names, mapping), 'Possible credential')
+        self.assertFalse(mapping.exists())
+
+    def test_masking_requires_the_final_secret_scan_to_pass(self):
+        names, mapping = self.masking_inputs()
+        self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
+        _, alias = self.preview_mask(names)
+        scanner = self.root.parent / 'check-both-scans'
+        scanner.write_text('#!/bin/sh\n'
+                           f'if grep -Fq {shlex.quote(alias)} scan/*.txt; then exit 2; fi\n'
+                           f'exec {shlex.quote(SCANNER)} "$@"\n')
+        scanner.chmod(0o700)
+        self.blocked(self.mask_export(names, mapping, scanner=str(scanner)), 'scanning did not complete cleanly')
+        self.assertFalse(mapping.exists())
+
+    def test_masking_store_code_does_not_claim_probe_evidence_for_alias(self):
+        names, mapping = self.masking_inputs()
+        config = self.root / 'app/etc/config.php'
+        config.write_text(config.read_text().replace("'default'", "'acmeline'"))
+        for path, page in zip(self.server.pages, ('homepage', 'pdp', 'plp'), strict=True):
+            self.server.evidence[path] = [('X-MageLens-Store-Code', 'acmeline'), ('X-MageLens-Page-Type', page)]
+        result = self.mask_export(names, mapping, store='acmeline')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
+        with zipfile.ZipFile(self.output / 'snapshot.zip') as snapshot:
+            receipt = json.loads(snapshot.read('magelens-snapshot.json'))
+            self.assertEqual(receipt['storeCode'], alias.lower())
+            self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
+            self.assertNotIn('storefrontChecks', receipt)
+            self.assertNotIn(b'acmeline', snapshot.read('app/etc/config.php'))
+
+    def test_masking_rejects_changes_to_supported_configuration_keys(self):
+        names, mapping = self.masking_inputs([['checkmo']])
+        self.blocked(self.mask_export(names, mapping), 'change the snapshot configuration')
+        self.assertFalse(mapping.exists())
+
+    def test_masking_declared_mixed_case_and_private_key_exclusion(self):
+        names, mapping = self.masking_inputs([['Acmeline', 'AcmeLine']])
+        self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="AcmeLine_Badge"/>')
+        key_source = self.put('app/code/Acmeline/Badge/view/frontend/web/fixture.txt', 'a1' * 32)
+        self.blocked(self.mask_export(names, mapping), 'recovery key occurs')
+        key_source.unlink()
+        result = self.mask_export(names, mapping)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
+        with zipfile.ZipFile(self.output / 'snapshot.zip') as snapshot:
+            config = snapshot.read(f'app/code/{alias}/Badge/etc/module.xml')
+            self.assertIn(f'{alias[:4]}{alias[4].upper()}{alias[5:]}_Badge'.encode(), config)
+
+    def test_restore_rejects_wrong_keys_tampering_and_unreviewed_inputs(self):
+        names, mapping = self.masking_inputs()
+        self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
+        result = self.mask_export(names, mapping)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = self.output / 'snapshot.zip'
+        restored = self.root.parent / 'restored'
+        result = self.restore('restore-snapshot', self.root.parent / 'missing.sealed', archive, restored)
+        self.assertIn('recovery file', result.stderr)
+        self.assertFalse(restored.exists())
+        result = self.restore('restore-snapshot', mapping, archive, restored, key='a2' * 32)
+        self.assertIn('authenticate', result.stderr)
+        self.assertFalse(restored.exists())
+        sealed = mapping.read_bytes()
+        mapping.write_bytes(sealed[:-1] + bytes([sealed[-1] ^ 1]))
+        result = self.restore('restore-snapshot', mapping, archive, restored)
+        self.assertIn('authenticate', result.stderr)
+        self.assertFalse(restored.exists())
+        mapping.write_bytes(sealed)
+        different = self.root.parent / 'different.zip'
+        with zipfile.ZipFile(different, 'w') as bundle:
+            bundle.writestr('tests/Avrzmilt.spec.js', '// Avrzmilt\n')
+        result = self.restore('restore-snapshot', mapping, different, restored)
+        self.assertIn('does not match', result.stderr)
+        self.assertFalse(restored.exists())
+        kit = self.root.parent / 'kit.zip'
+        with zipfile.ZipFile(kit, 'w') as bundle:
+            bundle.writestr('valid/Avrzmilt.spec.js', '// Avrzmilt\n')
+            bundle.writestr('../outside.js', '// Avrzmilt\n')
+        result = self.restore('restore-kit', mapping, archive, restored, kit=kit)
+        self.assertIn('unsafe path', result.stderr)
+        self.assertFalse(restored.exists())
+        self.assertFalse((self.root.parent / 'outside.js').exists())
 
     def test_exact_export_and_exclusions(self):
         for path in ('auth.json', 'app/etc/env.php', 'var/log/system.log', 'pub/media/private.png',
