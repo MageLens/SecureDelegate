@@ -47,7 +47,9 @@ final class StoreSnapshot
     private int $visited = 0;
     private finfo $type;
 
-    public function __construct(private string $root, private string $work, private string $scanner)
+    public function __construct(
+        private string $root, private string $work, private string $scanner, private ?string $recoveryKey = null,
+    )
     {
         $this->type = new finfo(FILEINFO_MIME_TYPE);
         foreach (['payload', 'scan', 'result'] as $directory) {
@@ -266,6 +268,12 @@ REGEX;
         if (self::secretAssignment($bytes) || self::secretAssignment($path)) {
             $location = hash('sha256', $path);
             throw new SnapshotError("Possible credential in snapshot entry {$id} (path SHA-256 {$location}).");
+        }
+        if ($this->recoveryKey !== null) {
+            $hex = bin2hex($this->recoveryKey);
+            if (str_contains($bytes, $this->recoveryKey) || stripos($bytes, $hex) !== false || stripos($path, $hex) !== false) {
+                throw new SnapshotError('The recovery key occurs in a selected snapshot entry. Move it outside the build.');
+            }
         }
         $extension = strtolower(pathinfo($file, PATHINFO_EXTENSION));
         $utf8 = preg_match('//u', $bytes) === 1;
@@ -601,7 +609,7 @@ REGEX;
         }
     }
 
-    public function export(string $store, array $urls): void
+    public function export(string $store, array $urls, ?SnapshotNames $names, bool $preview): string
     {
         foreach (self::REQUIRED as $path) {
             $info = $this->inspect($path, true);
@@ -628,7 +636,86 @@ REGEX;
         $receipt = ['version' => 2, 'storeCode' => $store, 'phpVersion' => PHP_VERSION, ...$probes];
         $this->stage('magelens-snapshot.json', json_encode($receipt, JSON_THROW_ON_ERROR) . "\n", 0644);
         $this->scan();
-        $this->archive($receipt);
+        if ($names === null) {
+            $this->archive($receipt);
+            return $this->work . '/result';
+        }
+
+        // The original scan has passed. Keep the two inventories separate and release the original bytes as we go.
+        removeSnapshotStage($this->work . '/scan');
+        $maskedWork = $this->work . '/masked';
+        if (!mkdir($maskedWork, 0700)) {
+            throw new SnapshotError('Cannot create private masking staging.');
+        }
+        $masked = new self($this->root, $maskedWork, $this->scanner, $this->recoveryKey);
+        $paths = new SnapshotPortablePaths();
+        $composer = $this->stagedBytes('composer.json');
+        foreach ($this->entries as $id => $entry) {
+            $original = $this->work . '/payload/' . $id;
+            $bytes = file_get_contents($original);
+            if ($bytes === false) {
+                throw new SnapshotError('Cannot read staged snapshot bytes for masking.');
+            }
+            if ($entry['path'] === 'composer.lock') {
+                $maskedComposer = $masked->stagedBytes('composer.json');
+                if ($maskedComposer === null) {
+                    throw new SnapshotError('The masking rules change a required snapshot path.');
+                }
+                [$path, $bytes] = $names->maskComposerLock($bytes, $composer, $maskedComposer);
+            } else {
+                [$path, $bytes] = $names->mask($entry['path'], $bytes);
+            }
+            if ($entry['path'] === 'magelens-snapshot.json') {
+                $maskedReceipt = self::checkedMaskedReceipt($receipt, $bytes);
+                $bytes = json_encode($maskedReceipt, JSON_THROW_ON_ERROR) . "\n";
+            }
+            $paths->add($path);
+            if (array_filter(explode('/', $path), self::prohibited(...))) {
+                throw new SnapshotError('A masking alias produced a path excluded by the snapshot policy.');
+            }
+            $masked->stage($path, $bytes, $entry['mode']);
+            if (!unlink($original)) {
+                throw new SnapshotError('Cannot discard original private staging bytes.');
+            }
+        }
+        foreach ([...self::REQUIRED, 'app/etc/config.php', 'magelens-snapshot.json'] as $path) {
+            if ($masked->stagedId($path) === null) {
+                throw new SnapshotError('The masking rules change a required snapshot path.');
+            }
+        }
+        $masked->checkComposer();
+        $maskedConfig = $masked->stagedBytes('app/etc/config.php');
+        if (SnapshotConfig::export($maskedConfig, $maskedReceipt['storeCode']) !== $maskedConfig) {
+            throw new SnapshotError('The masking rules change the snapshot configuration schema or its supported settings.');
+        }
+        $masked->scan();
+        $names->preview();
+        if (!$preview) {
+            $masked->archive($maskedReceipt);
+        }
+        return $maskedWork . '/result';
+    }
+
+    private static function checkedMaskedReceipt(array $receipt, string $bytes): array
+    {
+        $masked = json_decode($bytes, true, 16, JSON_THROW_ON_ERROR);
+        $store = $masked['storeCode'] ?? '';
+        if (!SnapshotConfig::storeCode($store)) {
+            throw new SnapshotError('The masking rules produced an invalid store code.');
+        }
+        $storeChanged = $receipt['storeCode'] !== $store;
+        $receipt['storeCode'] = $store;
+        foreach (array_keys($receipt['storefrontChecks'] ?? []) as $page) {
+            $receipt['storefrontChecks'][$page]['storeCode'] = $store;
+        }
+        if ($receipt !== $masked) {
+            throw new SnapshotError('The masking rules change the snapshot receipt protocol.');
+        }
+        if ($storeChanged) {
+            // The probe established identity for the original store code only.
+            unset($masked['storefrontChecks']);
+        }
+        return $masked;
     }
 }
 
@@ -641,10 +728,48 @@ function removeSnapshotStage(string $stage): void
     @rmdir($stage);
 }
 
+function snapshotNewPath(string $destination): string
+{
+    $parent = realpath(dirname($destination));
+    if (!$parent || !is_dir($parent) || !str_starts_with($destination, '/')
+        || !preg_match('/\A[A-Za-z0-9_-][A-Za-z0-9_.-]{0,100}\z/D', basename($destination))) {
+        throw new SnapshotError('Use a new absolute output path with an existing parent directory.');
+    }
+    $output = rtrim($parent, '/') . '/' . basename($destination);
+    if (file_exists($output) || is_link($output)) {
+        throw new SnapshotError('The output path already exists. Use a new path.');
+    }
+    return $output;
+}
+
+function publishSnapshotDirectory(string $staged, string $output): void
+{
+    if (!@mkdir($output, 0700)) {
+        throw new SnapshotError('Cannot reserve the new output directory.');
+    }
+    if (!rename($staged, $output)) {
+        @rmdir($output);
+        throw new SnapshotError('Cannot publish to the new output directory.');
+    }
+}
+
 function snapshotMain(array $arguments): void
 {
-    if (count($arguments) !== 7) {
-        throw new SnapshotError('Usage: php store-snapshot.php STORE_CODE /new/output-dir HOMEPAGE_URL PDP_URL PLP_URL /absolute/path/to/gitleaks');
+    $command = $arguments[1] ?? '';
+    $option = $arguments[7] ?? '';
+    $preview = $option === '--preview-names';
+    $mask = $option === '--mask-names';
+    if ($preview || $mask || in_array($command, ['restore-snapshot', 'restore-kit'], true)) {
+        require __DIR__ . '/store-snapshot-names.php';
+        if (in_array($command, ['restore-snapshot', 'restore-kit'], true)) {
+            require __DIR__ . '/store-snapshot-restore.php';
+            SnapshotRestore::run($arguments);
+            return;
+        }
+    }
+    if (count($arguments) !== ($preview ? 9 : ($mask ? 10 : 7))) {
+        throw new SnapshotError('Usage: php store-snapshot.php STORE_CODE /new/output-dir HOMEPAGE_URL PDP_URL PLP_URL '
+            . '/absolute/path/to/gitleaks [--preview-names /rules.json | --mask-names /rules.json /mapping]');
     }
     [, $store, $destination, $home, $pdp, $plp, $scannerPath] = $arguments;
     if (PHP_VERSION_ID < 80300 || PHP_VERSION_ID >= 80700 || !class_exists(ZipArchive::class)
@@ -653,37 +778,54 @@ function snapshotMain(array $arguments): void
         throw new SnapshotError('Use PHP CLI 8.3–8.6 with curl, fileinfo, tokenizer, zip and proc_open enabled.');
     }
     $root = realpath(getcwd() ?: '');
-    $parent = realpath(dirname($destination));
+    $output = snapshotNewPath($destination);
+    $parent = dirname($output);
     $scanner = realpath($scannerPath);
-    if (!$root || $root === '/' || !SnapshotConfig::storeCode($store) || !$parent || !is_dir($parent)
-        || !str_starts_with($destination, '/') || StoreSnapshot::inside($parent, $root)
-        || !preg_match('/\A[A-Za-z0-9_-][A-Za-z0-9_.-]{0,100}\z/D', basename($destination))) {
+    if (!$root || $root === '/' || !SnapshotConfig::storeCode($store) || StoreSnapshot::inside($parent, $root)) {
         throw new SnapshotError('Use a valid store code and a new absolute output directory outside the Magento root.');
     }
     if (!$scanner || !str_starts_with($scannerPath, '/') || !is_file($scanner) || !is_executable($scanner)
         || StoreSnapshot::inside($scanner, $root)) {
         throw new SnapshotError('Supply the absolute path to a trusted Gitleaks executable outside the Magento build.');
     }
-    $output = rtrim($parent, '/') . '/' . basename($destination);
-    if (file_exists($output) || is_link($output)) {
-        throw new SnapshotError('The output directory already exists. Use a new directory.');
+    $mapping = $mask ? snapshotNewPath($arguments[9]) : null;
+    if ($mapping !== null && ($mapping === $output || StoreSnapshot::inside($mapping, $root))) {
+        throw new SnapshotError('Keep the recovery file outside both the Magento build and the snapshot output.');
     }
     $stage = $parent . '/.magelens-snapshot-' . bin2hex(random_bytes(16));
     umask(0077);
     if (!mkdir($stage, 0700)) {
         throw new SnapshotError('Cannot create private snapshot staging.');
     }
-    $reserved = false;
+    $sealed = false;
     try {
-        (new StoreSnapshot($root, $stage, $scanner))->export($store, ['homepage' => $home, 'pdp' => $pdp, 'plp' => $plp]);
-        $reserved = @mkdir($output, 0700);
-        if (!$reserved || !rename($stage . '/result', $output)) {
-            throw new SnapshotError('Cannot publish the snapshot to the new output directory.');
+        $key = $preview || $mask ? SnapshotNames::key() : null;
+        $names = $key !== null ? SnapshotNames::fromFile($arguments[8], $key) : null;
+        if ($names !== null && StoreSnapshot::inside(realpath($arguments[8]) ?: $root, $root)) {
+            throw new SnapshotError('Keep the masking rules outside the Magento build.');
         }
-        $reserved = false;
+        $result = (new StoreSnapshot($root, $stage, $scanner, $key))->export(
+            $store, ['homepage' => $home, 'pdp' => $pdp, 'plp' => $plp], $names, $preview,
+        );
+        if ($preview) {
+            return;
+        }
+        if ($mapping !== null) {
+            $digest = hash_file('sha256', $result . '/snapshot.zip');
+            if ($digest === false) {
+                throw new SnapshotError('Cannot bind the recovery mapping to the reviewed ZIP.');
+            }
+            $names->seal($mapping, $key, $digest);
+            $sealed = true;
+        }
+        publishSnapshotDirectory($result, $output);
+        $sealed = false;
     } finally {
-        if ($reserved) {
-            @rmdir($output);
+        if (isset($key)) {
+            sodium_memzero($key);
+        }
+        if ($sealed) {
+            @unlink($mapping);
         }
         removeSnapshotStage($stage);
     }
