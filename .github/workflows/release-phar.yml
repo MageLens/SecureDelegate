@@ -1,4 +1,4 @@
-name: SecureDelegate JAR
+name: SecureDelegate PHAR
 
 on:
   pull_request:
@@ -18,7 +18,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
-      jar: ${{ steps.version.outputs.jar }}
+      phar: ${{ steps.version.outputs.phar }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -31,20 +31,16 @@ jobs:
           version=0.0.0-ci
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
             version=${GITHUB_REF_NAME#v}
-            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ || "$version" == *-SNAPSHOT ]]; then
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]; then
               echo 'Use a release tag such as v1.0.0 or v1.1.0-rc.1.' >&2
               exit 1
             fi
           fi
-          printf 'version=%s\njar=securedelegate-%s.jar\n' "$version" "$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: temurin
-          java-version: '17'
+          printf 'version=%s\nphar=securedelegate-%s.phar\n' "$version" "$version" >> "$GITHUB_OUTPUT"
       - uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc # 2.37.1
         with:
           php-version: '8.3'
-          extensions: curl, fileinfo, sodium, tokenizer, zip
+          extensions: curl, fileinfo, phar, sodium, tokenizer, zip
           coverage: none
       - name: Install Gitleaks
         run: |
@@ -55,17 +51,17 @@ jobs:
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum --check
           tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
           echo "MAGELENS_SNAPSHOT_GITLEAKS=$RUNNER_TEMP/gitleaks" >> "$GITHUB_ENV"
-      - name: Build and smoke-test the JAR
+      - name: Build and smoke-test the PHAR
         env:
-          JAR: ${{ steps.version.outputs.jar }}
+          PHAR: ${{ steps.version.outputs.phar }}
         run: |
-          ./build-jar.sh "$JAR"
-          MAGELENS_SNAPSHOT_JAR="$JAR" python3 store-snapshot.test.py -v
+          php -d phar.readonly=0 build-phar.php "$PHAR"
+          MAGELENS_SNAPSHOT_PHAR="$PHAR" python3 store-snapshot.test.py -v
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name == 'release'
         with:
-          name: securedelegate-jar
-          path: ${{ steps.version.outputs.jar }}
+          name: securedelegate-phar
+          path: ${{ steps.version.outputs.phar }}
           if-no-files-found: error
 
   publish-package:
@@ -77,21 +73,21 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: securedelegate-jar
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+          name: securedelegate-phar
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2
         with:
-          distribution: temurin
-          java-version: '17'
-          server-id: github
+          version: '1.4.0'
       - name: Publish to GitHub Packages
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.build.outputs.version }}
-          JAR: ${{ needs.build.outputs.jar }}
+          PHAR: ${{ needs.build.outputs.phar }}
         run: |
-          mvn --batch-mode --no-transfer-progress org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \
-            -DrepositoryId=github -Durl="https://maven.pkg.github.com/${GITHUB_REPOSITORY,,}" \
-            -DgroupId=com.magelens -DartifactId=securedelegate -Dversion="$VERSION" -Dpackaging=jar -Dfile="$JAR"
+          printf '%s\n' "$GITHUB_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          oras push "ghcr.io/${GITHUB_REPOSITORY,,}:v$VERSION" \
+            --artifact-type application/vnd.magelens.securedelegate.phar.v1 \
+            --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            "$PHAR:application/octet-stream"
 
   attach-release-asset:
     if: github.event_name == 'release'
@@ -102,9 +98,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: securedelegate-jar
-      - name: Attach the tested JAR to the release
+          name: securedelegate-phar
+      - name: Attach the tested PHAR to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          JAR: ${{ needs.build.outputs.jar }}
-        run: gh release upload --repo "$GITHUB_REPOSITORY" -- "$GITHUB_REF_NAME" "$JAR"
+          PHAR: ${{ needs.build.outputs.phar }}
+        run: gh release upload --repo "$GITHUB_REPOSITORY" -- "$GITHUB_REF_NAME" "$PHAR"

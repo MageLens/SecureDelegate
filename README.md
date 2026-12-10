@@ -4,19 +4,19 @@ Copyright (c)  MageLens
 
 # SecureDelegate Magento snapshot exporter
 
-SecureDelegate is a local tool for preparing an installed Magento build for MageLens test generation. Run the JAR to create `snapshot.zip` with the code and runtime files needed for the selected store view. You can mask selected company, brand or project names in the exported code. The ZIP excludes Git metadata and history, Composer `auth.json`, private keys and database dumps. Masking rules, keys and recovery files stay with you. Review `snapshot.zip` locally before sharing it.
+SecureDelegate is a local tool for preparing an installed Magento build for MageLens test generation. Run the PHP PHAR to create `snapshot.zip` with the code and runtime files needed for the selected store view. You can mask selected company, brand or project names in the exported code. The ZIP excludes Git metadata and history, Composer `auth.json`, private keys and database dumps. Masking rules, keys and recovery files stay with you. Review `snapshot.zip` locally before sharing it.
 
 From the Magento root, replace the example URLs and paths, then run this command. Choose a new output directory outside the build.
 
 ```sh
-jar="$(mktemp /tmp/securedelegate-1.0.0.XXXXXX.jar)" && curl -fsSL https://github.com/MageLens/SecureDelegate/releases/download/v1.0.0/securedelegate-1.0.0.jar -o "$jar" && java -jar "$jar" default /path/to/new-snapshot https://shop.example.test/ https://shop.example.test/fixture-product.html https://shop.example.test/fixture-category.html /absolute/path/to/gitleaks
+phar="$(mktemp /tmp/securedelegate-1.0.0.XXXXXX.phar)" && curl -fsSL https://github.com/MageLens/SecureDelegate/releases/download/v1.0.0/securedelegate-1.0.0.phar -o "$phar" && php "$phar" default /path/to/new-snapshot https://shop.example.test/ https://shop.example.test/fixture-product.html https://shop.example.test/fixture-category.html /absolute/path/to/gitleaks
 ```
 
 ## Prerequisites
 
-Use Linux with Java 17 or newer, the `curl` command, and PHP CLI 8.3–8.6 on `PATH` with `curl`, `fileinfo`, `tokenizer`, `zip` and `proc_open` enabled. Masking and restore also require PHP sodium. Pass the absolute path to a trusted local Gitleaks executable outside the Magento build. The regression suite uses [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1).
+Use Linux with the `curl` command and PHP CLI 8.3–8.6 on `PATH` with `curl`, `fileinfo`, `phar`, `tokenizer`, `zip` and `proc_open` enabled. Masking and restore also require PHP sodium. Pass the absolute path to a trusted local Gitleaks executable outside the Magento build. The regression suite uses [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1).
 
-The download uses the public GitHub Release asset and requires no GitHub account, Composer credentials or SecureDelegate source checkout. Keep the downloaded JAR for masking and restore. The examples below use `$jar` from the quick start.
+The download uses the public GitHub Release asset and requires no GitHub account, Composer credentials or SecureDelegate source checkout. Keep the downloaded PHAR for masking and restore. The examples below use `$phar` from the quick start.
 
 Use an installed development or CI build of the store view you want to test. Keep its source stable during export and serve it with synthetic data. Install private Composer dependencies and apply required patches in your environment before exporting. A production dependency install with `composer install --no-dev` avoids exporting development-only tools from `vendor/`.
 
@@ -48,7 +48,7 @@ php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;' > /private/snapshot.key
 From the Magento root, run the usual export command with `--preview-names` and redirect the private key from disk. The preview scans both inventories, validates the masked configuration and Composer data, and prints each rule's alias and replacement counts.
 
 ```sh
-java -jar "$jar" default /path/to/new-snapshot \
+php "$phar" default /path/to/new-snapshot \
   https://shop.example.test/ https://shop.example.test/fixture-product.html \
   https://shop.example.test/fixture-category.html /absolute/path/to/gitleaks \
   --preview-names /private/names.json < /private/snapshot.key
@@ -63,10 +63,10 @@ Matching applies to literal occurrences in filenames and in supported UTF-8 sour
 Use the reviewed masked ZIP, recovery file and original key to restore the exported source, or add the reviewed generated kit ZIP to restore a Cypress or Playwright suite. Each command writes to a new directory for inspection and leaves the input archives intact.
 
 ```sh
-java -jar "$jar" restore-snapshot /private/snapshot.recovery \
+php "$phar" restore-snapshot /private/snapshot.recovery \
   /path/to/new-snapshot/snapshot.zip /path/to/restored-source < /private/snapshot.key
 
-java -jar "$jar" restore-kit /private/snapshot.recovery \
+php "$phar" restore-kit /private/snapshot.recovery \
   /path/to/new-snapshot/snapshot.zip /path/to/generated-kit.zip /path/to/restored-tests < /private/snapshot.key
 ```
 
@@ -86,13 +86,13 @@ python3 store-snapshot.test.py -v
 
 Run the same suite with PHP 8.3, 8.4, 8.5 and 8.6 when qualifying a change to the exporter. Rehearsing an exported build requires the reviewed archive, a disposable database with synthetic fixtures and a storefront smoke check.
 
-To build and test the JAR locally, use a JDK 17 or newer and put `php` and `gitleaks` on `PATH`.
+To build and test the PHAR locally, put `php` and `gitleaks` on `PATH` and choose a new output file. Only the build command enables PHAR writes.
 
 ```sh
-./build-jar.sh /tmp/securedelegate-local.jar
-MAGELENS_SNAPSHOT_JAR=/tmp/securedelegate-local.jar python3 store-snapshot.test.py -v
+php -d phar.readonly=0 build-phar.php /tmp/securedelegate-local.phar
+MAGELENS_SNAPSHOT_PHAR=/tmp/securedelegate-local.phar python3 store-snapshot.test.py -v
 ```
 
 ## Publishing
 
-Publish a GitHub Release from a tag such as `v1.0.0` or `v1.1.0-rc.1`. The release workflow builds from that tag's commit, tests the JAR, publishes it as `com.magelens:securedelegate:<version>` to GitHub Packages, and attaches the same JAR to the release. For the first JAR release, use `v1.0.0` to match the quick start.
+Publish a GitHub Release from a tag such as `v1.0.0` or `v1.1.0-rc.1`. The release workflow builds from that tag's commit, tests the PHAR, publishes it as an OCI artifact at `ghcr.io/magelens/securedelegate:<tag>` in GitHub Packages, and attaches the same PHAR to the release. For the first PHAR release, use `v1.0.0` to match the quick start.

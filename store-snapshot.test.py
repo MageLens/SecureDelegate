@@ -18,11 +18,10 @@ from pathlib import Path
 COLLECTOR = Path(__file__).with_name('store-snapshot.php').resolve()
 PHP = os.environ.get('MAGELENS_SNAPSHOT_PHP') or shutil.which('php')
 SCANNER = os.environ.get('MAGELENS_SNAPSHOT_GITLEAKS') or shutil.which('gitleaks')
-JAR = os.environ.get('MAGELENS_SNAPSHOT_JAR')
-JAVA = shutil.which('java')
-if JAR and not (PHP and SCANNER and JAVA and Path(JAR).is_file()):
-    raise RuntimeError('Packaged CLI tests require Java, PHP, Gitleaks and an existing JAR')
-EXPORTER = [JAVA, '-jar', str(Path(JAR).resolve())] if JAR else [PHP, str(COLLECTOR)]
+PHAR = os.environ.get('MAGELENS_SNAPSHOT_PHAR')
+if PHAR and not (PHP and SCANNER and Path(PHAR).is_file()):
+    raise RuntimeError('Packaged CLI tests require PHP, Gitleaks and an existing PHAR')
+EXPORTER = [PHP, str(Path(PHAR).resolve() if PHAR else COLLECTOR)]
 CANARY = 'DEMO_SNAPSHOT_EXCLUSION_80791'
 
 

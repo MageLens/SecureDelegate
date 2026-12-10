@@ -753,6 +753,11 @@ function publishSnapshotDirectory(string $staged, string $output): void
     }
 }
 
+function snapshotUsagePrefix(): string
+{
+    return str_starts_with(__DIR__, 'phar://') ? 'Usage: php securedelegate.phar ' : 'Usage: php store-snapshot.php ';
+}
+
 function snapshotMain(array $arguments): void
 {
     $command = $arguments[1] ?? '';
@@ -768,7 +773,7 @@ function snapshotMain(array $arguments): void
         }
     }
     if (count($arguments) !== ($preview ? 9 : ($mask ? 10 : 7))) {
-        throw new SnapshotError('Usage: php store-snapshot.php STORE_CODE /new/output-dir HOMEPAGE_URL PDP_URL PLP_URL '
+        throw new SnapshotError(snapshotUsagePrefix() . 'STORE_CODE /new/output-dir HOMEPAGE_URL PDP_URL PLP_URL '
             . '/absolute/path/to/gitleaks [--preview-names /rules.json | --mask-names /rules.json /mapping]');
     }
     [, $store, $destination, $home, $pdp, $plp, $scannerPath] = $arguments;
