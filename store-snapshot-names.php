@@ -309,16 +309,10 @@ final class SnapshotNames
         return [$path, SnapshotComposerLock::replaceHash($masked, $hash)];
     }
 
-    public function restoreComposerLock(string $path, string $bytes, ?string $maskedComposer): array
+    public function restoreComposerLock(string $path, string $bytes): array
     {
         if ($this->originalComposerHash === null) {
             return $this->restore($path, $bytes);
-        }
-        if ($maskedComposer !== null) {
-            $hash = SnapshotComposerLock::readHash($bytes);
-            if ($hash === null || SnapshotComposerLock::hashIncludesPolicy($maskedComposer, $hash) === null) {
-                throw new SnapshotError('The generated kit contains a stale Composer lock. Supply the reviewed source pair.');
-            }
         }
         [$path, $restored] = $this->restore($path, SnapshotComposerLock::replaceHash($bytes, self::HASH_PLACEHOLDER));
         return [$path, SnapshotComposerLock::replaceHash($restored, $this->originalComposerHash)];
@@ -414,7 +408,7 @@ REGEX;
         return md5(json_encode($content, JSON_THROW_ON_ERROR));
     }
 
-    public static function hashIncludesPolicy(string $composer, string $hash): ?bool
+    private static function hashIncludesPolicy(string $composer, string $hash): ?bool
     {
         $manifest = json_decode($composer, true, 128, JSON_THROW_ON_ERROR);
         if (hash_equals(self::hashManifest($manifest, true), $hash)) {

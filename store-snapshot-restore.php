@@ -42,31 +42,12 @@ final class SnapshotRestore
         }
         try {
             $copy = $stage . '/input.zip';
-            $source = fopen($input, 'rb');
-            $target = fopen($copy, 'xb');
-            try {
-                $size = $source ? (fstat($source)['size'] ?? null) : null;
-                $copied = $source && $target ? stream_copy_to_stream($source, $target, self::MAX_BYTES + 1) : false;
-                if ($copied === false || $copied !== $size || $copied > self::MAX_BYTES
-                    || (fstat($source)['size'] ?? null) !== $size || !fflush($target)) {
-                    throw new SnapshotError('Cannot copy the reviewed ZIP to private staging within the archive size limit.');
-                }
-            } finally {
-                if ($source) {
-                    fclose($source);
-                }
-                if ($target) {
-                    fclose($target);
-                }
-            }
-            if (hash_file('sha256', $kit ? $snapshot : $copy) !== $digest) {
-                throw new SnapshotError('The reviewed snapshot does not match the authenticated recovery mapping.');
-            }
+            self::copyArchive($input, $copy);
             $result = $stage . '/result';
             if (!mkdir($result, 0700)) {
                 throw new SnapshotError('Cannot create private restore staging.');
             }
-            self::unpack($copy, $names, $result, $kit ? $digest : null);
+            self::unpack($copy, $names, $result, $digest, $kit ? $snapshot : null);
             publishSnapshotDirectory($result, $output);
         } finally {
             removeSnapshotStage($stage);
@@ -74,14 +55,35 @@ final class SnapshotRestore
         fwrite(STDOUT, "Restored files are ready for inspection in the new output directory.\n");
     }
 
-    private static function readKitFile(ZipArchive $zip, string $path): ?string
+    private static function copyArchive(string $input, string $copy): void
+    {
+        $source = fopen($input, 'rb');
+        $target = fopen($copy, 'xb');
+        try {
+            $size = $source ? (fstat($source)['size'] ?? null) : null;
+            $copied = $source && $target ? stream_copy_to_stream($source, $target, self::MAX_BYTES + 1) : false;
+            if ($copied === false || $copied !== $size || $copied > self::MAX_BYTES
+                || (fstat($source)['size'] ?? null) !== $size || !fflush($target)) {
+                throw new SnapshotError('Cannot copy the reviewed ZIP to private staging within the archive size limit.');
+            }
+        } finally {
+            if ($source) {
+                fclose($source);
+            }
+            if ($target) {
+                fclose($target);
+            }
+        }
+    }
+
+    private static function readArchiveFile(ZipArchive $zip, string $path): ?string
     {
         $entry = $zip->statName($path);
         if ($entry === false) {
             return null;
         }
         if ($entry['size'] < 1 || $entry['size'] > self::MAX_FILE || ($entry['encryption_method'] ?? 0) !== 0) {
-            throw new SnapshotError('The generated kit contains unreadable or oversized metadata.');
+            throw new SnapshotError('The reviewed ZIP contains unreadable or oversized metadata.');
         }
         return self::readEntry($zip, $entry, false);
     }
@@ -90,7 +92,7 @@ final class SnapshotRestore
     {
         // TestLibrary uses the current customer layout when both manifest paths exist.
         $folder = $zip->statName('magelens/manifest.json') === false ? 'delivery' : 'magelens';
-        $bytes = self::readKitFile($zip, "$folder/manifest.json");
+        $bytes = self::readArchiveFile($zip, "$folder/manifest.json");
         $manifest = $bytes === null ? null : json_decode($bytes, false, 128);
         $source = $manifest->sourceSnapshotSha256 ?? null;
         if (!is_string($source) || !preg_match('/\A[0-9a-f]{64}\z/D', $source)) {
@@ -99,8 +101,26 @@ final class SnapshotRestore
         if (!hash_equals($digest, $source)) {
             throw new SnapshotError('The generated kit source snapshot digest does not match the authenticated recovery mapping.');
         }
-        $index = self::readKitFile($zip, "$folder/files.json");
+        $index = self::readArchiveFile($zip, "$folder/files.json");
         return new SnapshotRestoredKit($folder, $manifest, $index);
+    }
+
+    private static function verifyKitComposer(ZipArchive $kit, string $snapshot): void
+    {
+        $zip = new ZipArchive();
+        if ($zip->open($snapshot, ZipArchive::RDONLY | ZipArchive::CHECKCONS) !== true) {
+            throw new SnapshotError('The reviewed snapshot is not a consistent ZIP archive.');
+        }
+        try {
+            foreach (['composer.json', 'composer.lock'] as $name) {
+                $reviewed = self::readArchiveFile($zip, $name);
+                if ($reviewed === null || $reviewed !== self::readArchiveFile($kit, "src/$name")) {
+                    throw new SnapshotError('The generated kit Composer files differ from the reviewed snapshot.');
+                }
+            }
+        } finally {
+            $zip->close();
+        }
     }
 
     private static function readEntry(ZipArchive $zip, array $entry, bool $directory): string
@@ -113,7 +133,8 @@ final class SnapshotRestore
         return $bytes;
     }
 
-    private static function unpack(string $archive, SnapshotNames $names, string $result, ?string $kitDigest): void
+    private static function unpack(string $archive, SnapshotNames $names, string $result, string $digest,
+        ?string $sourceSnapshot): void
     {
         $zip = new ZipArchive();
         if ($zip->open($archive, ZipArchive::RDONLY | ZipArchive::CHECKCONS) !== true) {
@@ -123,8 +144,24 @@ final class SnapshotRestore
             if ($zip->numFiles < 1 || $zip->numFiles > self::MAX_ENTRIES) {
                 throw new SnapshotError('The reviewed ZIP exceeds the supported bounds or is empty.');
             }
-            $kit = $kitDigest === null ? null : self::readKit($zip, $kitDigest);
-            $lockPath = $kit === null ? 'composer.lock' : 'src/composer.lock';
+            $bundlesComposer = $sourceSnapshot !== null && $zip->locateName('src/composer.json') !== false
+                && $zip->locateName('src/composer.lock') !== false;
+            $snapshot = $sourceSnapshot ?? $archive;
+            if ($bundlesComposer) {
+                // Authenticate the same private copy whose entries are compared below.
+                $reviewedCopy = dirname($archive) . '/snapshot.zip';
+                self::copyArchive($snapshot, $reviewedCopy);
+                $snapshot = $reviewedCopy;
+            }
+            if (hash_file('sha256', $snapshot) !== $digest) {
+                throw new SnapshotError('The reviewed snapshot does not match the authenticated recovery mapping.');
+            }
+            $kit = $sourceSnapshot === null ? null : self::readKit($zip, $digest);
+            if ($bundlesComposer) {
+                self::verifyKitComposer($zip, $snapshot);
+                unlink($snapshot);
+            }
+            $lockPath = $kit === null ? 'composer.lock' : ($bundlesComposer ? 'src/composer.lock' : null);
             $inputPaths = new SnapshotPortablePaths();
             $outputPaths = new SnapshotPortablePaths();
             $kit?->reservePaths($outputPaths);
@@ -152,10 +189,8 @@ final class SnapshotRestore
                 $originalPath = $path;
                 $originalBytes = $bytes;
                 if (!$kit?->preserves($path, $directory)) {
-                    $applicationLock = !$directory && $path === $lockPath;
-                    $composer = $applicationLock && $kit !== null ? self::readKitFile($zip, 'src/composer.json') : null;
-                    [$path, $bytes] = $applicationLock && ($kit === null || $composer !== null)
-                        ? $names->restoreComposerLock($path, $bytes, $composer) : $names->restore($path, $bytes);
+                    [$path, $bytes] = !$directory && $path === $lockPath
+                        ? $names->restoreComposerLock($path, $bytes) : $names->restore($path, $bytes);
                 }
                 $outputPaths->add($path, $directory);
                 $mode = $os === ZipArchive::OPSYS_UNIX && ($attributes & (0111 << 16)) ? 0700 : 0600;
@@ -181,6 +216,7 @@ final class SnapshotRestore
 final class SnapshotRestoredKit
 {
     private ?stdClass $originalIndex;
+    private array $unindexedDigests = [];
     private array $index = [];
 
     public function __construct(private string $folder, private stdClass $manifest, ?string $indexBytes)
@@ -216,23 +252,28 @@ final class SnapshotRestoredKit
     public function record(string $original, string $originalBytes, string $path, string $bytes, int $mode): void
     {
         $metadata = $original === "{$this->folder}/manifest.json" || $original === "{$this->folder}/files.json";
-        if ($this->originalIndex === null || !property_exists($this->originalIndex, $original)) {
+        $listed = $this->originalIndex !== null && property_exists($this->originalIndex, $original);
+        if (!$listed) {
             if ($metadata || self::isOriginalReport($original)) {
                 return;
             }
             if ($this->originalIndex !== null) {
                 throw new SnapshotError('The generated kit contains an unlisted file outside its recorded inventory.');
             }
-        } else {
+        }
+        $originalDigest = hash('sha256', $originalBytes);
+        if ($listed) {
             $entry = $this->originalIndex->{$original};
             if (!is_array($entry) || !array_is_list($entry) || count($entry) !== 2
                 || !is_int($entry[0]) || !is_string($entry[1]) || (bool) ($entry[0] & 0111) !== (bool) ($mode & 0111)
-                || !hash_equals(hash('sha256', $originalBytes), $entry[1])
+                || !hash_equals($originalDigest, $entry[1])
                 || $metadata) {
                 throw new SnapshotError('The generated kit contains a file that differs from its recorded inventory.');
             }
+        } else {
+            $this->unindexedDigests[$original] = $originalDigest;
         }
-        $this->index[$path] = [$mode, $bytes === $originalBytes && isset($entry) ? $entry[1] : hash('sha256', $bytes)];
+        $this->index[$path] = [$mode, $bytes === $originalBytes ? $originalDigest : hash('sha256', $bytes)];
     }
 
     private static function jsonObject(string $bytes): stdClass
@@ -260,9 +301,9 @@ final class SnapshotRestoredKit
 
     private function checkOriginalDigest(string $path, mixed $digest): void
     {
-        if (!is_string($digest) || !preg_match('/\A[0-9a-f]{64}\z/D', $digest)
-            || ($this->originalIndex !== null && ($this->originalIndex->{$path}[1] ?? null) !== $digest)) {
-            throw new SnapshotError('The generated kit metadata differs from its recorded inventory.');
+        $actual = $this->originalIndex->{$path}[1] ?? $this->unindexedDigests[$path] ?? null;
+        if (!is_string($digest) || !preg_match('/\A[0-9a-f]{64}\z/D', $digest) || $actual !== $digest) {
+            throw new SnapshotError('A generated kit file differs from the digest recorded in its metadata.');
         }
     }
 
@@ -332,7 +373,7 @@ final class SnapshotRestoredKit
             $this->checkOriginalDigest($shards, $this->manifest->shardPlanDigest);
             $this->manifest->shardPlanDigest = $this->localDigest($shards);
         }
-        if (!empty($this->manifest->configDigest)) {
+        if (isset($this->manifest->configDigest)) {
             $runner = $this->manifest->runner ?? null;
             if ($this->folder === 'magelens' && !in_array($runner, ['cypress', 'playwright'], true)) {
                 throw new SnapshotError('The generated kit does not specify a supported browser runner.');

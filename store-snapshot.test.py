@@ -268,9 +268,9 @@ echo Acmeline\Badge\Block\Acmeline::html();
         lock = json.loads((self.root / 'composer.lock').read_text())
         lock['packages-dev'] = []
 
-        def content_hash(package_name, policy):
+        def content_hash(package_name, policy, requirement='1.0.0'):
             payload = {'config': {'platform': {'php': '8.4.0'}}, 'name': package_name,
-                       'require': {'magento/product-community-edition': '2.4.9', 'private/addon': '1.0.0'}}
+                       'require': {'magento/product-community-edition': '2.4.9', 'private/addon': requirement}}
             if policy is not None:
                 payload['config']['policy'] = policy
             encoded = json.dumps(payload, separators=(',', ':')).replace('/', r'\/')
@@ -305,8 +305,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
                 self.assertEqual((restored / 'composer.json').read_bytes(), original_composer.read_bytes())
                 self.assertEqual((restored / 'composer.lock').read_bytes(), original_lock.read_bytes())
 
-                def write_kit(kit, store_lock):
-                    files = {'src/composer.json': composer_bytes, 'src/composer.lock': store_lock,
+                def write_kit(kit, store_composer, store_lock):
+                    files = {'src/composer.json': store_composer, 'src/composer.lock': store_lock,
                              'composer.lock': lock_bytes}
                     digests = {path: hashlib.sha256(body).hexdigest() for path, body in files.items()}
                     inventory = json.dumps({path: [0o644, digest] for path, digest in digests.items()}).encode()
@@ -321,7 +321,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
                             bundle.writestr(path, body)
 
                 kit = self.root.parent / f'kit-{include_policy}.zip'
-                write_kit(kit, lock_bytes)
+                write_kit(kit, composer_bytes, lock_bytes)
                 restored_kit = self.root.parent / f'restored-kit-{include_policy}'
                 result = self.restore('restore-kit', recovery, archive, restored_kit, kit=kit)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -336,13 +336,23 @@ echo Acmeline\Badge\Block\Acmeline::html();
                     self.assertEqual(manifest['files'][path], digest)
                     self.assertEqual(index[path][1], digest)
 
-                stale_lock = json.dumps({**masked_lock, 'content-hash': original_hash}).encode()
-                write_kit(kit, stale_lock)
-                rejected = self.root.parent / f'rejected-kit-{include_policy}'
-                result = self.restore('restore-kit', recovery, archive, rejected, kit=kit)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn('stale Composer lock', result.stderr)
-                self.assertFalse(rejected.exists())
+                changed_composer = {**masked_composer, 'require': {**masked_composer['require'], 'private/addon': '^1.0'}}
+                changed_hash = content_hash(masked_composer['name'], policy, '^1.0')
+                self.assertNotEqual(changed_hash, masked_lock['content-hash'])
+                changed_lock = {**masked_lock, 'content-hash': changed_hash}
+                for variant, kit_composer, kit_lock in (
+                    ('stale', composer_bytes, json.dumps({**masked_lock, 'content-hash': original_hash}).encode()),
+                    ('fresh', json.dumps(changed_composer).encode(), json.dumps(changed_lock).encode()),
+                    ('lock-only', composer_bytes, lock_bytes + b'\n'),
+                    ('manifest-only', composer_bytes + b'\n', lock_bytes),
+                ):
+                    with self.subTest(variant=variant):
+                        write_kit(kit, kit_composer, kit_lock)
+                        rejected = self.root.parent / f'rejected-kit-{include_policy}-{variant}'
+                        result = self.restore('restore-kit', recovery, archive, rejected, kit=kit)
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn('Composer files differ from the reviewed snapshot', result.stderr)
+                        self.assertFalse(rejected.exists())
 
     def test_masking_rejects_an_existing_stale_composer_lock(self):
         names, mapping = self.masking_inputs()
@@ -541,6 +551,51 @@ echo Acmeline\Badge\Block\Acmeline::html();
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(diagnostic, result.stderr)
                 self.assertFalse(output.exists())
+
+    def test_restore_kit_checks_supplied_file_digests_without_an_inventory(self):
+        names, mapping = self.masking_inputs()
+        self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
+        exported = self.mask_export(names, mapping)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        archive = self.output / 'snapshot.zip'
+        alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', exported.stdout)[1]
+        source = f'src/app/code/{alias}/Badge/README.md'
+        spec = f'playwright/e2e/{alias}.spec.js'
+        profile = 'playwright/fixtures/selection/store-extract.json'
+        plan = 'magelens/shard-plan.json'
+        files = {
+            source: alias.encode(), spec: f'// Check {alias}\n'.encode(),
+            profile: json.dumps({'storeCode': alias.lower()}).encode(),
+            plan: json.dumps({'shards': [{'specs': [spec]}]}).encode(),
+        }
+        def sha(body):
+            return hashlib.sha256(body).hexdigest()
+
+        files['magelens/case-map.json'] = json.dumps({'files': [{'file': spec, 'sha256': sha(files[spec])}]}).encode()
+        manifest = {
+            'sourceSnapshotSha256': sha(archive.read_bytes()), 'runner': 'playwright',
+            'files': {source: sha(files[source])}, 'configDigest': sha(files[profile]),
+            'shardPlanDigest': sha(files[plan]),
+        }
+        kit = self.root.parent / 'manifest-only-kit.zip'
+        for number, changed in enumerate((None, source, spec, profile, plan)):
+            with self.subTest(changed=changed):
+                with zipfile.ZipFile(kit, 'w') as bundle:
+                    bundle.writestr('magelens/manifest.json', json.dumps(manifest))
+                    for path, body in files.items():
+                        bundle.writestr(path, body + b'\n' if path == changed else body)
+                output = self.root.parent / f'restored-manifest-only-{number}'
+                result = self.restore('restore-kit', mapping, archive, output, kit=kit)
+                if changed is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    restored_source = source.replace(alias, 'Acmeline')
+                    self.assertEqual((output / restored_source).read_bytes(), b'Acmeline')
+                    index = json.loads((output / 'magelens/files.json').read_bytes())
+                    self.assertEqual(index[restored_source][1], sha(b'Acmeline'))
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('differs from the digest recorded in its metadata', result.stderr)
+                    self.assertFalse(output.exists())
 
     def test_masking_rejects_overlaps_alias_collisions_and_unsupported_references(self):
         path = 'app/code/Acmeline/Badge/view/frontend/web'
