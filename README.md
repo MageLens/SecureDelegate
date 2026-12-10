@@ -32,9 +32,51 @@ The exporter reconstructs `app/etc/config.php` from literal module flags, routin
 
 Review `manifest.json` for the file list and per-file hashes before sending `snapshot.zip`. The ZIP contains `magelens-snapshot.json` with the selected store view and the local probe results. The manifest and checksum files stay with your local review. Verify the archive with `sha256sum -c snapshot.zip.sha256` from the output directory. Reports identify suspected files by inventory position or by a SHA-256 of their relative path, so a path containing a credential cannot be printed. For a known relative path, compute its diagnostic hash with `printf '%s' 'vendor/package/file.php' | sha256sum`. Findings and scanner errors prevent publication. Remove sensitive material from the local build and export again. Secret scanning detects known patterns and cannot establish the absence of arbitrary secrets embedded in code or static assets. Review custom source and assets before transfer.
 
+## Mask selected names locally
+
+Use a SecureDelegate checkout with name masking and PHP sodium. Keep the rules, key and recovery file in a private local directory outside Magento and the export directory. The rules file contains the original names. Each list starts with one name and can include additional spellings that differ only by letter case.
+
+```json
+[["Acmeline", "AcmeLine"], ["DistinctBrand"]]
+```
+
+Use a separate list for each distinct spelling family. Each name takes four to 64 ASCII letters or digits, starts with a letter, and contains at least four letters. The exporter handles the supplied case, uppercase, lowercase and initial-capital case. Use the same key and rules for preview and export. The derived aliases preserve the original length, initial, digits and letter case so Composer's generated PSR-4 data can still resolve the renamed namespaces. The ZIP carries the aliases through execution and retry. Generate a fresh random key for an independent export.
+
+```sh
+umask 077
+php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;' > /private/snapshot.key
+```
+
+From the Magento root, run the usual export command with `--preview-names` and redirect the private key from disk. The preview scans both inventories, validates the masked configuration and Composer data, and prints each rule's alias and replacement counts.
+
+```sh
+php /path/to/SecureDelegate/store-snapshot.php default /path/to/new-snapshot \
+  https://shop.example.test/ https://shop.example.test/fixture-product.html \
+  https://shop.example.test/fixture-category.html /absolute/path/to/gitleaks \
+  --preview-names /private/names.json < /private/snapshot.key
+```
+
+Repeat with `--mask-names /private/names.json /private/snapshot.recovery` to write the ZIP and a separate authenticated, encrypted recovery file bound to that ZIP's SHA-256. Upload only `snapshot.zip`. Keep the reviewed ZIP, recovery file and key for restoring generated tests.
+
+Matching applies to literal occurrences in filenames and in supported UTF-8 source, layout, configuration, style, fixture and snapshot files. It also checks for residual names visible in common percent, HTML, and JavaScript-style hex escapes. Overlapping names, existing aliases, undeclared case variants and recognized occurrences in unsupported formats stop the export. Names assembled at runtime, stored outside the snapshot, hidden in other encodings or rendered into images require local review. Probe results describe the original build. When a store code is masked, the receipt retains reachability and drops the original store's identity evidence. Rehearse the masked build in a disposable Magento environment before upload.
+
+## Restore locally
+
+Use the reviewed masked ZIP, recovery file and original key to restore the exported source, or add the reviewed generated kit ZIP to restore a Cypress or Playwright suite. Each command writes to a new directory for inspection and leaves the input archives intact.
+
+```sh
+php /path/to/SecureDelegate/store-snapshot.php restore-snapshot /private/snapshot.recovery \
+  /path/to/new-snapshot/snapshot.zip /path/to/restored-source < /private/snapshot.key
+
+php /path/to/SecureDelegate/store-snapshot.php restore-kit /private/snapshot.recovery \
+  /path/to/new-snapshot/snapshot.zip /path/to/generated-kit.zip /path/to/restored-tests < /private/snapshot.key
+```
+
+Use a kit generated from that reviewed snapshot. Restore checks the mapping against the supplied snapshot and validates the kit's ZIP entries. Review the restored tests before running them against the unmasked checkout.
+
 ## Focused local verification
 
-Use Python 3 and the PHP and Gitleaks prerequisites above. Run from the root of a clean SecureDelegate checkout or the extracted release archive. The suite uses a loopback HTTP fixture and a small Magento-shaped installed tree with a synthetic private Composer package. It exercises storefront failures before copying, raw secret exclusions, credential-bearing Composer metadata, source and filename scanning, links, an incomplete vendor installation, scanner errors, and archive integrity.
+Use Python 3 and the PHP and Gitleaks prerequisites above, including sodium for masking. Run from the root of a clean SecureDelegate checkout or the extracted source archive. The suite uses a loopback HTTP fixture and a small Magento-shaped installed tree with a synthetic private Composer package. It exercises storefront failures, credential exclusions, archive integrity, masked module loading, test restoration, and wrong-key or tampered recovery files. With Node installed, it also runs the restored test fixture against the original fixture markup.
 
 ```sh
 MAGELENS_SNAPSHOT_PHP=/absolute/path/to/php \
