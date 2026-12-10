@@ -1,0 +1,110 @@
+name: SecureDelegate JAR
+
+on:
+  pull_request:
+  release:
+    types: [published]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      jar: ${{ steps.version.outputs.jar }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # A release event's SHA is the commit at the published tag.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Determine package version
+        id: version
+        run: |
+          version=0.0.0-ci
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            version=${GITHUB_REF_NAME#v}
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ || "$version" == *-SNAPSHOT ]]; then
+              echo 'Use a release tag such as v1.0.0 or v1.1.0-rc.1.' >&2
+              exit 1
+            fi
+          fi
+          printf 'version=%s\njar=securedelegate-%s.jar\n' "$version" "$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc # 2.37.1
+        with:
+          php-version: '8.3'
+          extensions: curl, fileinfo, sodium, tokenizer, zip
+          coverage: none
+      - name: Install Gitleaks
+        run: |
+          archive="$RUNNER_TEMP/gitleaks_8.30.1_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            --output "$archive"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          echo "MAGELENS_SNAPSHOT_GITLEAKS=$RUNNER_TEMP/gitleaks" >> "$GITHUB_ENV"
+      - name: Build and smoke-test the JAR
+        env:
+          JAR: ${{ steps.version.outputs.jar }}
+        run: |
+          ./build-jar.sh "$JAR"
+          MAGELENS_SNAPSHOT_JAR="$JAR" python3 store-snapshot.test.py -v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'release'
+        with:
+          name: securedelegate-jar
+          path: ${{ steps.version.outputs.jar }}
+          if-no-files-found: error
+
+  publish-package:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: securedelegate-jar
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          server-id: github
+      - name: Publish to GitHub Packages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+          JAR: ${{ needs.build.outputs.jar }}
+        run: |
+          mvn --batch-mode --no-transfer-progress org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \
+            -DrepositoryId=github -Durl="https://maven.pkg.github.com/${GITHUB_REPOSITORY,,}" \
+            -DgroupId=com.magelens -DartifactId=securedelegate -Dversion="$VERSION" -Dpackaging=jar -Dfile="$JAR"
+
+  attach-release-asset:
+    if: github.event_name == 'release'
+    needs: [build, publish-package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: securedelegate-jar
+      - name: Attach the tested JAR to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JAR: ${{ needs.build.outputs.jar }}
+        run: gh release upload --repo "$GITHUB_REPOSITORY" -- "$GITHUB_REF_NAME" "$JAR"

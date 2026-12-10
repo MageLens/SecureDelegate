@@ -18,6 +18,11 @@ from pathlib import Path
 COLLECTOR = Path(__file__).with_name('store-snapshot.php').resolve()
 PHP = os.environ.get('MAGELENS_SNAPSHOT_PHP') or shutil.which('php')
 SCANNER = os.environ.get('MAGELENS_SNAPSHOT_GITLEAKS') or shutil.which('gitleaks')
+JAR = os.environ.get('MAGELENS_SNAPSHOT_JAR')
+JAVA = shutil.which('java')
+if JAR and not (PHP and SCANNER and JAVA and Path(JAR).is_file()):
+    raise RuntimeError('Packaged CLI tests require Java, PHP, Gitleaks and an existing JAR')
+EXPORTER = [JAVA, '-jar', str(Path(JAR).resolve())] if JAR else [PHP, str(COLLECTOR)]
 CANARY = 'DEMO_SNAPSHOT_EXCLUSION_80791'
 
 
@@ -41,7 +46,7 @@ class Storefront(BaseHTTPRequestHandler):
 @unittest.skipUnless(PHP and SCANNER, 'Requires PHP CLI with curl and zip, and Gitleaks')
 class SnapshotTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(prefix='securedelegate fixture ')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / 'shop'
         self.output = Path(self.temp.name) / 'export'
@@ -115,7 +120,7 @@ return array(
         return target
 
     def run_export(self, urls=None, scanner=None, store='default', extra=(), key=None):
-        return subprocess.run([PHP, str(COLLECTOR), store, str(self.output),
+        return subprocess.run([*EXPORTER, store, str(self.output),
                                *(urls or self.urls()), scanner or SCANNER, *extra], cwd=self.root,
                               input=key, text=True, capture_output=True, timeout=60)
 
@@ -123,7 +128,7 @@ return array(
         return [f'http://127.0.0.1:{self.server.server_port}{path}' for path in self.server.pages]
 
     def blocked(self, result, message):
-        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(message, result.stderr)
         self.assertNotIn(CANARY, result.stdout + result.stderr)
         self.assertFalse(self.output.exists())
@@ -144,7 +149,7 @@ return array(
 
     def restore(self, mode, mapping, archive, output, kit=None, key='a1' * 32):
         inputs = [str(kit)] if kit is not None else []
-        return subprocess.run([PHP, str(COLLECTOR), mode, str(mapping), str(archive), *inputs, str(output)],
+        return subprocess.run([*EXPORTER, mode, str(mapping), str(archive), *inputs, str(output)],
                               cwd=self.root, input=key, text=True, capture_output=True, timeout=60)
 
     @staticmethod
@@ -154,6 +159,10 @@ return array(
 
     def test_mask_preview_export_boot_and_restore(self):
         names, mapping = self.masking_inputs()
+        excluded = ('.git/objects/deleted-secret', 'auth.json', 'vendor/composer/dump.sql',
+                    'vendor/composer/.env.production', 'app/code/Merchant/Addon/private.key')
+        for path in excluded:
+            self.put(path, CANARY)
         module = 'app/code/Acmeline/Badge'
         self.put(f'{module}/Block/Acmeline.php', r"""<?php
 namespace Acmeline\Badge\Block;
@@ -217,9 +226,15 @@ echo Acmeline\Badge\Block\Acmeline::html();
                          ['manifest.json', 'snapshot.zip', 'snapshot.zip.sha256'])
         masked = self.root.parent / 'masked-shop'
         with zipfile.ZipFile(archive) as snapshot:
+            self.assertTrue(set(excluded).isdisjoint(snapshot.namelist()))
+            self.assertNotIn(names.name, snapshot.namelist())
+            self.assertNotIn(mapping.name, snapshot.namelist())
             for path in snapshot.namelist():
                 self.assertNotIn('acmeline', path.lower())
-                self.assertNotIn(b'acmeline', snapshot.read(path).lower())
+                content = snapshot.read(path)
+                self.assertNotIn(b'acmeline', content.lower())
+                self.assertNotIn(CANARY.encode(), content)
+                self.assertNotIn(b'a1' * 32, content)
             self.assertIn(f'app/code/{alias}/Badge/Block/{alias}.php', snapshot.namelist())
             self.assertIn(f'vendor/{lower}/addon/registration.php', snapshot.namelist())
             snapshot.extractall(masked)
