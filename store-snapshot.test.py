@@ -317,17 +317,164 @@ echo Acmeline\Badge\Block\Acmeline::html();
 
         output = self.root.parent / 'restored-tests'
         kit = self.root.parent / 'kit.zip'
-        for manifest, diagnostic in (
-            (None, 'source snapshot digest'),
-            ({'sourceSnapshotSha256': 'unknown'}, 'source snapshot digest'),
-            ({'sourceSnapshotSha256': hashlib.sha256(second.read_bytes()).hexdigest()}, 'does not match'),
+        for folder, manifest, diagnostic in (
+            ('delivery', None, 'source snapshot digest'),
+            ('delivery', {'sourceSnapshotSha256': 'unknown'}, 'source snapshot digest'),
+            ('delivery', {'sourceSnapshotSha256': hashlib.sha256(second.read_bytes()).hexdigest()}, 'does not match'),
+            ('magelens', {'sourceSnapshotSha256': 'unknown'}, 'source snapshot digest'),
+            ('magelens', {'sourceSnapshotSha256': hashlib.sha256(second.read_bytes()).hexdigest()}, 'does not match'),
         ):
-            with self.subTest(manifest=manifest):
+            with self.subTest(layout=folder, manifest=manifest):
                 with zipfile.ZipFile(kit, 'w') as bundle:
                     bundle.writestr(f'tests/{alias}.spec.js', f'const selector = "#{alias.lower()}-badge";\n')
+                    if folder == 'magelens':
+                        # The legacy manifest cannot override the current customer manifest.
+                        self.write_kit_manifest(bundle, first)
                     if manifest is not None:
-                        bundle.writestr('delivery/manifest.json', json.dumps(manifest))
+                        bundle.writestr(f'{folder}/manifest.json', json.dumps(manifest))
                 result = self.restore('restore-kit', mapping, first, output, kit=kit)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_restore_kit_rebuilds_local_inventory_in_both_customer_layouts(self):
+        names, mapping = self.masking_inputs()
+        self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
+        exported = self.mask_export(names, mapping)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        archive = self.output / 'snapshot.zip'
+        snapshot_bytes = archive.read_bytes()
+        digest = hashlib.sha256(snapshot_bytes).hexdigest()
+        alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', exported.stdout)[1].lower()
+        spec = f'playwright/e2e/{alias}.spec.js'
+        source = f'src/app/code/{alias}/README.md'
+        fixture = f'playwright/fixtures/{alias}.php'
+        case = {'file': spec, 'titlePath': [f'{alias} badge'], 'caseId': 'badge-visible', 'helperFiles': [],
+                'line': 1, 'column': 1}
+        identity = {'customerSha': '0' * 40, 'runner': 'playwright', 'attempt': 'generated-1'}
+
+        def sha(body):
+            return hashlib.sha256(body.encode()).hexdigest()
+
+        for folder, report in (('magelens', 'coverage/original-verification'), ('delivery', 'verified-report')):
+            with self.subTest(layout=folder):
+                profile = ('playwright/fixtures/selection' if folder == 'magelens' else 'functional-tests') + '/store-extract.json'
+                bodies = {
+                    spec: f'const selector = "#{alias}-badge";\n', source: f'{alias}\n',
+                    fixture: f'<?php return "{alias}";\n',
+                    profile: json.dumps({'storeCode': alias}),
+                    f'{folder}/shard-plan.json': json.dumps({'version': 1, 'shards': [
+                        {'id': 1, 'reason': 'Check the storefront badge', 'specs': [spec], 'domains': [
+                            {'key': 'storefront', 'area': 'Storefront', 'caseIds': [case['caseId']]},
+                        ]},
+                    ]}),
+                }
+                bodies[f'{folder}/case-map.json'] = json.dumps({
+                    **identity, 'version': 1,
+                    'files': [{'file': spec, 'sha256': sha(bodies[spec])}], 'tests': [case],
+                })
+                indexed = {path: [0o755 if path == fixture else 0o644, sha(body)] for path, body in bodies.items()}
+                inventory = json.dumps(indexed)
+                masked_manifest = {
+                    **identity, 'sourceSnapshotSha256': digest, 'payloadDigest': sha(inventory),
+                    'customerCi': True, 'externalCaseMapping': True, 'gaps': [], 'diagnostic': False,
+                    'repository': 'example/store', 'applicationRoot': '.', 'storeCode': alias, 'requestedCount': 1,
+                    'cases': [{'id': case['caseId'], 'batch': 1, 'area': 'Storefront'}],
+                    'files': {source: sha(bodies[source])}, 'configDigest': sha(bodies[profile]),
+                    'shardPlanDigest': sha(bodies[f'{folder}/shard-plan.json']),
+                }
+                if folder == 'magelens':
+                    masked_manifest['customerLayout'] = 1
+                receipt = json.dumps({'file': spec, 'payloadDigest': masked_manifest['payloadDigest']})
+                kit = self.root.parent / f'{folder}.zip'
+                with zipfile.ZipFile(kit, 'w') as bundle:
+                    bundle.writestr(f'{folder}/manifest.json', json.dumps(masked_manifest))
+                    bundle.writestr(f'{folder}/files.json', inventory)
+                    bundle.writestr(f'{report}/results.json', receipt)
+                    for path, body in bodies.items():
+                        entry = zipfile.ZipInfo(path)
+                        entry.external_attr = (0o100000 | indexed[path][0]) << 16
+                        bundle.writestr(entry, body)
+                original_kit = kit.read_bytes()
+                restored = self.root.parent / f'restored-{folder}'
+                result = self.restore('restore-kit', mapping, archive, restored, kit=kit)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                restored_manifest = json.loads((restored / folder / 'manifest.json').read_text())
+                restored_inventory = (restored / folder / 'files.json').read_bytes()
+                self.assertEqual(restored_manifest['payloadDigest'], hashlib.sha256(restored_inventory).hexdigest())
+                self.assertEqual(restored_manifest['sourceSnapshotSha256'], digest)
+                index = json.loads(restored_inventory)
+                self.assertEqual(set(index), {path.replace(alias, 'acmeline') for path in bodies})
+                for path, (mode, file_digest) in index.items():
+                    target = restored / path
+                    self.assertEqual(target.stat().st_mode & 0o777, mode)
+                    self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), file_digest)
+                restored_spec = spec.replace(alias, 'acmeline')
+                restored_source = source.replace(alias, 'acmeline')
+                case_map = json.loads((restored / folder / 'case-map.json').read_text())
+                self.assertEqual(case_map['files'], [{'file': restored_spec, 'sha256': index[restored_spec][1]}])
+                self.assertEqual(case_map['tests'][0]['titlePath'], ['acmeline badge'])
+                self.assertEqual(restored_manifest['files'], {restored_source: index[restored_source][1]})
+                self.assertEqual(restored_manifest['configDigest'], index[profile][1])
+                self.assertEqual(restored_manifest['shardPlanDigest'], index[f'{folder}/shard-plan.json'][1])
+                self.assertEqual((restored / fixture.replace(alias, 'acmeline')).read_text(), '<?php return "acmeline";\n')
+                self.assertEqual((restored / report / 'results.json').read_text(), receipt)
+                self.assertEqual(kit.read_bytes(), original_kit)
+                self.assertEqual(archive.read_bytes(), snapshot_bytes)
+
+    def test_restore_kit_preserves_snapshot_digest_containing_hex_alias(self):
+        archive = self.root.parent / 'snapshot.zip'
+        for number in range(32):
+            with zipfile.ZipFile(archive, 'w') as bundle:
+                bundle.writestr(zipfile.ZipInfo('lib/README.md'), f'Synthetic snapshot fixture {number}\n')
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            match = re.search('[a-f]{4}', digest)
+            if match:
+                break
+        self.assertIsNotNone(match)
+        alias = match[0]
+        name = f'{alias[0]}xyz'
+        mapping = self.root.parent / 'recovery.sealed'
+        subprocess.run([PHP, '-r', "class SnapshotError extends RuntimeException {} "
+                        "require $argv[1]; (new SnapshotNames([['name' => $argv[3], 'alias' => $argv[4]]]))"
+                        "->seal($argv[2], hex2bin(str_repeat('a1', 32)), $argv[5]);",
+                        str(COLLECTOR.with_name('store-snapshot-names.php')), str(mapping), name, alias, digest], check=True)
+        kit = self.root.parent / 'kit.zip'
+        with zipfile.ZipFile(kit, 'w') as bundle:
+            self.write_kit_manifest(bundle, archive)
+            bundle.writestr('tests/badge.spec.js', f'const selector = "#{alias}-badge";\n')
+        restored = self.root.parent / 'restored'
+        result = self.restore('restore-kit', mapping, archive, restored, kit=kit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((restored / 'delivery/manifest.json').read_text())['sourceSnapshotSha256'], digest)
+        self.assertIn(f'#{name}-badge', (restored / 'tests/badge.spec.js').read_text())
+
+    def test_restore_kit_rejects_an_inconsistent_original_inventory(self):
+        names, mapping = self.masking_inputs()
+        exported = self.mask_export(names, mapping)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        archive = self.output / 'snapshot.zip'
+        source_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        path = 'playwright/e2e/badge.spec.js'
+        old_body = b'// original spec\n'
+        index = json.dumps({path: [0o644, hashlib.sha256(old_body).hexdigest()]})
+        index_digest = hashlib.sha256(index.encode()).hexdigest()
+        output = self.root.parent / 'restored'
+        for digest, entries, diagnostic in (
+            ('0' * 64, {path: old_body}, 'inventory differs from its manifest'),
+            (index_digest, {path: b'// changed spec\n'}, 'file that differs from its recorded inventory'),
+            (index_digest, {}, 'missing a file from its recorded inventory'),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                kit = self.root.parent / 'kit.zip'
+                with zipfile.ZipFile(kit, 'w') as bundle:
+                    bundle.writestr('magelens/manifest.json', json.dumps({
+                        'sourceSnapshotSha256': source_digest, 'payloadDigest': digest,
+                    }))
+                    bundle.writestr('magelens/files.json', index)
+                    for entry, body in entries.items():
+                        bundle.writestr(entry, body)
+                result = self.restore('restore-kit', mapping, archive, output, kit=kit)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(diagnostic, result.stderr)
                 self.assertFalse(output.exists())

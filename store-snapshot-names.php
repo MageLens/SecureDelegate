@@ -320,6 +320,24 @@ final class SnapshotNames
             $composerLock ? SnapshotComposerLock::replaceHash($restored, $this->originalComposerHash) : $restored];
     }
 
+    public function restoreKitMetadata(mixed $value, string $path): mixed
+    {
+        // Metadata keys and digests belong to the kit format. Restore its text values.
+        if (is_string($value) && !preg_match('/\A(?:[a-f0-9]{32}|[a-f0-9]{40}|(?:sha256:)?[a-f0-9]{64})\z/iD', $value)) {
+            return $this->substitute($value, $path, true, true);
+        }
+        if (is_array($value)) {
+            foreach ($value as &$item) {
+                $item = $this->restoreKitMetadata($item, $path);
+            }
+        } elseif ($value instanceof stdClass) {
+            foreach ($value as $key => $item) {
+                $value->{$key} = $this->restoreKitMetadata($item, $path);
+            }
+        }
+        return $value;
+    }
+
     public function preview(): void
     {
         foreach ($this->counts as $index => $counts) {

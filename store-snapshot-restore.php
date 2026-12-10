@@ -10,7 +10,6 @@ final class SnapshotRestore
     private const MAX_ENTRIES = 150_000;
     private const MAX_FILE = 24_000_000;
     private const MAX_BYTES = 2_000_000_000;
-    private const KIT_MANIFEST = 'delivery/manifest.json';
 
     public static function run(array $arguments): void
     {
@@ -75,21 +74,43 @@ final class SnapshotRestore
         fwrite(STDOUT, "Restored files are ready for inspection in the new output directory.\n");
     }
 
-    private static function verifyKitSource(ZipArchive $zip, string $digest): void
+    private static function readKitFile(ZipArchive $zip, string $path): ?string
     {
-        $entry = $zip->statName(self::KIT_MANIFEST);
-        $bytes = $entry && $entry['size'] > 0 && $entry['size'] <= self::MAX_FILE
-            && ($entry['encryption_method'] ?? 0) === 0
-            ? $zip->getFromIndex($entry['index'], $entry['size'] + 1) : false;
-        $manifest = $bytes !== false && strlen($bytes) === $entry['size']
-            ? json_decode($bytes, true, 128) : null;
-        $source = $manifest['sourceSnapshotSha256'] ?? null;
+        $entry = $zip->statName($path);
+        if ($entry === false) {
+            return null;
+        }
+        if ($entry['size'] < 1 || $entry['size'] > self::MAX_FILE || ($entry['encryption_method'] ?? 0) !== 0) {
+            throw new SnapshotError('The generated kit contains unreadable or oversized metadata.');
+        }
+        return self::readEntry($zip, $entry, false);
+    }
+
+    private static function readKit(ZipArchive $zip, string $digest): SnapshotRestoredKit
+    {
+        // TestLibrary uses the current customer layout when both manifest paths exist.
+        $folder = $zip->statName('magelens/manifest.json') === false ? 'delivery' : 'magelens';
+        $bytes = self::readKitFile($zip, "$folder/manifest.json");
+        $manifest = $bytes === null ? null : json_decode($bytes, false, 128);
+        $source = $manifest->sourceSnapshotSha256 ?? null;
         if (!is_string($source) || !preg_match('/\A[0-9a-f]{64}\z/D', $source)) {
-            throw new SnapshotError('The generated kit must record its source snapshot digest in delivery/manifest.json.');
+            throw new SnapshotError('The generated kit must record its source snapshot digest in magelens/manifest.json or delivery/manifest.json.');
         }
         if (!hash_equals($digest, $source)) {
             throw new SnapshotError('The generated kit source snapshot digest does not match the authenticated recovery mapping.');
         }
+        $index = self::readKitFile($zip, "$folder/files.json");
+        return new SnapshotRestoredKit($folder, $manifest, $index);
+    }
+
+    private static function readEntry(ZipArchive $zip, array $entry, bool $directory): string
+    {
+        $bytes = $directory ? '' : $zip->getFromIndex($entry['index'], $entry['size'] + 1);
+        if ($bytes === false || strlen($bytes) !== $entry['size']
+            || hash('crc32b', $bytes) !== sprintf('%08x', $entry['crc'])) {
+            throw new SnapshotError('The reviewed ZIP contains an inconsistent entry.');
+        }
+        return $bytes;
     }
 
     private static function unpack(string $archive, SnapshotNames $names, string $result, ?string $kitDigest): void
@@ -102,11 +123,10 @@ final class SnapshotRestore
             if ($zip->numFiles < 1 || $zip->numFiles > self::MAX_ENTRIES) {
                 throw new SnapshotError('The reviewed ZIP exceeds the supported bounds or is empty.');
             }
-            if ($kitDigest !== null) {
-                self::verifyKitSource($zip, $kitDigest);
-            }
+            $kit = $kitDigest === null ? null : self::readKit($zip, $kitDigest);
             $inputPaths = new SnapshotPortablePaths();
             $outputPaths = new SnapshotPortablePaths();
+            $kit?->reservePaths($outputPaths);
             $seen = [];
             $total = 0;
             for ($index = 0; $index < $zip->numFiles; $index++) {
@@ -127,25 +147,197 @@ final class SnapshotRestore
                 if (($type !== 0 && $type !== ($directory ? 0040000 : 0100000)) || ($directory && $entry['size'] !== 0)) {
                     throw new SnapshotError('The reviewed ZIP contains a link, special file or invalid directory.');
                 }
-                $bytes = $directory ? '' : $zip->getFromIndex($index, $entry['size'] + 1);
-                if ($bytes === false || strlen($bytes) !== $entry['size']
-                    || hash('crc32b', $bytes) !== sprintf('%08x', $entry['crc'])) {
-                    throw new SnapshotError('The reviewed ZIP contains an inconsistent entry.');
+                $bytes = self::readEntry($zip, $entry, $directory);
+                $originalPath = $path;
+                $originalBytes = $bytes;
+                if (!$kit?->preserves($path)) {
+                    [$path, $bytes] = $names->restore($path, $bytes, $kit === null);
                 }
-                [$path, $bytes] = $names->restore($path, $bytes, $kitDigest === null);
                 $outputPaths->add($path, $directory);
                 $target = $result . '/' . $path;
                 $parent = $directory ? $target : dirname($target);
                 if (!is_dir($parent) && !mkdir($parent, 0700, true)) {
                     throw new SnapshotError('Cannot create a restored directory.');
                 }
-                if (!$directory && (file_put_contents($target, $bytes) !== strlen($bytes)
-                    || !chmod($target, $os === ZipArchive::OPSYS_UNIX && ($attributes & (0111 << 16)) ? 0700 : 0600))) {
-                    throw new SnapshotError('Cannot write a restored file.');
+                if (!$directory) {
+                    $mode = $os === ZipArchive::OPSYS_UNIX && ($attributes & (0111 << 16)) ? 0700 : 0600;
+                    if (file_put_contents($target, $bytes) !== strlen($bytes) || !chmod($target, $mode)) {
+                        throw new SnapshotError('Cannot write a restored file.');
+                    }
+                    $kit?->record($originalPath, $originalBytes, $path, $bytes, $mode);
                 }
             }
+            $kit?->finish($result, $names);
         } finally {
             $zip->close();
         }
+    }
+}
+
+final class SnapshotRestoredKit
+{
+    private ?stdClass $originalIndex;
+    private array $index = [];
+
+    public function __construct(private string $folder, private stdClass $manifest, ?string $indexBytes)
+    {
+        $digest = $manifest->payloadDigest ?? null;
+        $this->originalIndex = $indexBytes === null ? null : self::jsonObject($indexBytes);
+        if (($indexBytes === null && property_exists($manifest, 'payloadDigest'))
+            || ($indexBytes !== null && (!is_string($digest) || !hash_equals(hash('sha256', $indexBytes), $digest)))) {
+            throw new SnapshotError('The generated kit inventory differs from its manifest.');
+        }
+    }
+
+    public function reservePaths(SnapshotPortablePaths $paths): void
+    {
+        if ($this->originalIndex === null) {
+            $paths->add("{$this->folder}/files.json");
+        }
+    }
+
+    private static function isOriginalReport(string $path): bool
+    {
+        return $path === 'verified-report' || str_starts_with($path, 'verified-report/')
+            || $path === 'execution-report' || str_starts_with($path, 'execution-report/')
+            || $path === 'coverage' || str_starts_with($path, 'coverage/');
+    }
+
+    public function preserves(string $path): bool
+    {
+        return self::isOriginalReport($path) || $path === $this->folder
+            || in_array($path, ["{$this->folder}/manifest.json", "{$this->folder}/files.json",
+                "{$this->folder}/case-map.json", "{$this->folder}/shard-plan.json"], true);
+    }
+
+    public function record(string $original, string $originalBytes, string $path, string $bytes, int $mode): void
+    {
+        if ($this->originalIndex === null) {
+            if ($original === "{$this->folder}/manifest.json" || self::isOriginalReport($original)) {
+                return;
+            }
+        } elseif (!property_exists($this->originalIndex, $original)) {
+            return;
+        } else {
+            $entry = $this->originalIndex->{$original};
+            if (!is_array($entry) || !array_is_list($entry) || count($entry) !== 2
+                || !is_int($entry[0]) || !is_string($entry[1]) || (bool) ($entry[0] & 0111) !== (bool) ($mode & 0111)
+                || !hash_equals(hash('sha256', $originalBytes), $entry[1])
+                || in_array($original, ["{$this->folder}/manifest.json", "{$this->folder}/files.json"], true)) {
+                throw new SnapshotError('The generated kit contains a file that differs from its recorded inventory.');
+            }
+        }
+        $this->index[$path] = [$mode, $bytes === $originalBytes && isset($entry) ? $entry[1] : hash('sha256', $bytes)];
+    }
+
+    private static function jsonObject(string $bytes): stdClass
+    {
+        $data = json_decode($bytes, false, 128);
+        if (!$data instanceof stdClass) {
+            throw new SnapshotError('The generated kit contains invalid JSON metadata.');
+        }
+        return $data;
+    }
+
+    private static function writeJson(string $target, stdClass $data): string
+    {
+        $bytes = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        if (file_put_contents($target, $bytes) !== strlen($bytes)) {
+            throw new SnapshotError('Cannot write the restored kit metadata.');
+        }
+        return hash('sha256', $bytes);
+    }
+
+    private function localDigest(string $path): string
+    {
+        return $this->index[$path][1] ?? throw new SnapshotError('The generated kit metadata references a missing inventory file.');
+    }
+
+    private function checkOriginalDigest(string $path, mixed $digest): void
+    {
+        if (!is_string($digest) || !preg_match('/\A[0-9a-f]{64}\z/D', $digest)
+            || ($this->originalIndex !== null && ($this->originalIndex->{$path}[1] ?? null) !== $digest)) {
+            throw new SnapshotError('The generated kit metadata differs from its recorded inventory.');
+        }
+    }
+
+    private function restoreCaseMap(string $result, SnapshotNames $names): void
+    {
+        $path = "{$this->folder}/case-map.json";
+        if (!isset($this->index[$path])) {
+            if (!empty($this->manifest->externalCaseMapping) || !empty($this->manifest->customerCi)) {
+                throw new SnapshotError('The generated kit is missing its case file bindings.');
+            }
+            return;
+        }
+        $caseMap = self::jsonObject(file_get_contents("$result/$path"));
+        if (!is_array($caseMap->files ?? null)) {
+            throw new SnapshotError('The generated kit is missing its case file bindings.');
+        }
+        foreach ($caseMap->files as $file) {
+            if (!is_string($file->file ?? null) || !is_string($file->sha256 ?? null)) {
+                throw new SnapshotError('The generated kit contains an invalid case file binding.');
+            }
+            $this->checkOriginalDigest($file->file, $file->sha256);
+        }
+        $names->restoreKitMetadata($caseMap, $path);
+        foreach ($caseMap->files as $file) {
+            $file->sha256 = $this->localDigest($file->file);
+        }
+        $this->index[$path][1] = self::writeJson("$result/$path", $caseMap);
+    }
+
+    public function finish(string $result, SnapshotNames $names): void
+    {
+        if ($this->originalIndex !== null && count($this->index) !== count(get_object_vars($this->originalIndex))) {
+            throw new SnapshotError('The generated kit is missing a file from its recorded inventory.');
+        }
+        $this->restoreCaseMap($result, $names);
+        $shards = "{$this->folder}/shard-plan.json";
+        if (isset($this->index[$shards])) {
+            $plan = self::jsonObject(file_get_contents("$result/$shards"));
+            $names->restoreKitMetadata($plan, $shards);
+            // TestLibrary requires these lists in the order of the restored paths and IDs.
+            foreach ($plan->shards ?? [] as $shard) {
+                if (isset($shard->specs)) {
+                    sort($shard->specs, SORT_STRING);
+                }
+                foreach ($shard->domains ?? [] as $domain) {
+                    sort($domain->caseIds, SORT_STRING);
+                }
+            }
+            $this->index[$shards][1] = self::writeJson("$result/$shards", $plan);
+        }
+
+        $manifestPath = "{$this->folder}/manifest.json";
+        $names->restoreKitMetadata($this->manifest, $manifestPath);
+        if (isset($this->manifest->files)) {
+            if (!$this->manifest->files instanceof stdClass && $this->manifest->files !== []) {
+                throw new SnapshotError('The generated kit contains an invalid application file inventory.');
+            }
+            $files = new stdClass();
+            foreach ($this->manifest->files as $path => $digest) {
+                $this->checkOriginalDigest((string) $path, $digest);
+                [$restored] = $names->restore((string) $path, '', false);
+                $files->{$restored} = $this->localDigest($restored);
+            }
+            $this->manifest->files = $files;
+        }
+        if (isset($this->manifest->shardPlanDigest)) {
+            $this->checkOriginalDigest($shards, $this->manifest->shardPlanDigest);
+            $this->manifest->shardPlanDigest = $this->localDigest($shards);
+        }
+        if (!empty($this->manifest->configDigest)) {
+            $runner = $this->manifest->runner ?? null;
+            if ($this->folder === 'magelens' && !in_array($runner, ['cypress', 'playwright'], true)) {
+                throw new SnapshotError('The generated kit does not specify a supported browser runner.');
+            }
+            $selection = $this->folder === 'magelens' ? "$runner/fixtures/selection" : 'functional-tests';
+            $this->checkOriginalDigest("$selection/store-extract.json", $this->manifest->configDigest);
+            $this->manifest->configDigest = $this->localDigest("$selection/store-extract.json");
+        }
+        ksort($this->index, SORT_STRING);
+        $this->manifest->payloadDigest = self::writeJson("$result/{$this->folder}/files.json", (object) $this->index);
+        self::writeJson("$result/$manifestPath", $this->manifest);
     }
 }
