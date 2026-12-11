@@ -32,6 +32,7 @@ foreach ($binaries as $file) {
     $archive->addFile("$bundle/$file", "gitleaks/$file");
     $archive["gitleaks/$file"]->compress(Phar::GZ);
 }
+$archive->addFile(__DIR__ . '/LICENSE', 'LICENSE');
 $archive->addFile("$bundle/LICENSE", 'gitleaks/LICENSE');
 $archive->setStub(<<<'PHP'
 <?php
