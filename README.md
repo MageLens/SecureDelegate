@@ -6,50 +6,44 @@ Copyright (c)  MageLens
 
 SecureDelegate is a local tool for preparing an installed Magento build for MageLens test generation. Run the PHP PHAR to create `snapshot.zip` with the code and runtime files needed for the selected store view. You can mask selected company, brand or project names in the exported code. The ZIP excludes Git metadata and history, Composer `auth.json`, private keys and database dumps. Masking rules, keys and recovery files stay with you. Review `snapshot.zip` locally before sharing it.
 
-Download the PHAR and run this in the directory where you saved it. [Download SecureDelegate v1.0.0](https://github.com/MageLens/SecureDelegate/releases/download/v1.0.0/securedelegate-1.0.0.phar)
+Download the PHAR, then run it from the root of your installed Magento build. [SecureDelegate releases](https://github.com/MageLens/SecureDelegate/releases)
 
 ```sh
-php securedelegate-1.0.0.phar
+php /path/to/securedelegate.phar
 ```
 
-Choose your installed Magento build and store view, then paste the homepage, product detail page and category listing page URLs when prompted. Press Enter to use the current directory and `default` store view. Gitleaks is bundled. SecureDelegate prints the path to `snapshot.zip` for local review.
-
-<details>
-<summary>Download and run from the terminal</summary>
-
-```sh
-phar=$(mktemp /tmp/securedelegate.XXXXXX.phar) && curl -fsSL https://github.com/MageLens/SecureDelegate/releases/download/v1.0.0/securedelegate-1.0.0.phar -o "$phar" && php "$phar"
-```
-
-</details>
+SecureDelegate selects the default active storefront, tests the homepage, a product detail page and a category listing page, then prints the path to `snapshot.zip` for local review. Gitleaks is bundled.
 
 ## Prerequisites
 
-Use Linux and PHP CLI 8.3–8.6 with `curl`, `fileinfo`, `phar`, `tokenizer`, `zip`, `zlib` and `proc_open` enabled. Masking and restore also require PHP sodium. The PHAR bundles Gitleaks for Linux x86-64 and ARM64. It extracts the scanner into private staging and deletes it after the run. The guided export creates a private directory under your home directory or the system temporary directory if home is unavailable or inside Magento. [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
+Use Linux and PHP CLI 8.3–8.6 with `curl`, `fileinfo`, `pdo_mysql`, `phar`, `tokenizer`, `zip`, `zlib` and `proc_open` enabled. Masking and restore also require PHP sodium. The PHAR bundles Gitleaks for Linux x86-64 and ARM64. It extracts the scanner into private staging and deletes it after the run. The automatic export creates a private directory under your home directory or the system temporary directory if home is unavailable or inside Magento. [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
 
-The public download requires no GitHub account, Composer credentials or SecureDelegate source checkout. Keep the PHAR for masking and restore. If you downloaded it in your browser, set `$phar` to its absolute path for the examples below.
+The public download requires no GitHub account, Composer credentials or SecureDelegate source checkout. Keep the PHAR for masking and restore. Set `$phar` to its absolute path for the examples below.
 
 Use an installed development or CI build of the store view you want to test. Keep its source stable during export and serve it with synthetic data. Install private Composer dependencies and apply required patches in your environment before exporting. A production dependency install with `composer install --no-dev` avoids exporting development-only tools from `vendor/`.
 
-Use the homepage, an accessible product detail page and a category listing page on the selected store view. Each must directly return HTTP 200 and a nonempty HTML response. The exporter probes three distinct URLs on the same origin with anonymous GET requests, verifies HTTPS certificates and discards response bodies. Use the final URLs without redirects, credentials, query strings or fragments. The selected store view must be active in the deployment configuration. If `app/etc/config.php` lacks the installed scope data, run `bin/magento app:config:dump scopes` in the development or CI build and review the resulting config before export.
+Automatic discovery uses the default MySQL connection in `app/etc/env.php` in a read-only transaction. Run it where that connection and the storefront are reachable. SecureDelegate resolves the storefront base URL from the deployed configuration and selects a random enabled product and category for the store view. It prefers entities without rewrite records and uses direct Magento routes whose request paths have no rewrite. Each page must return nonempty HTML with HTTP 200 on the same origin. The probes send anonymous GET requests, verify HTTPS certificates and discard response bodies. [Adobe Commerce deployment configuration](https://experienceleague.adobe.com/en/docs/commerce-operations/configuration-guide/files/config-reference-envphp)
 
-For CI or a custom output location, pass the inputs explicitly from the Magento root. Choose a new output directory outside the build.
+For CI, a different store view or a custom output location, pass the store code and a new directory outside the build. An optional homepage override can point the probes to a reachable storefront. The previous form with three explicit page URLs remains available for existing scripts.
 
 ```sh
-php "$phar" default /path/to/new-snapshot \
-  https://shop.example.test/ https://shop.example.test/fixture-product.html \
-  https://shop.example.test/fixture-category.html
+php "$phar" default /path/to/new-snapshot
+php "$phar" default /path/to/new-snapshot https://shop.example.test/
 ```
 
-If the output filesystem disallows execution or your Linux architecture needs a different scanner, add the absolute path to a trusted Gitleaks executable outside Magento after the page URLs. The standalone PHP source also takes the scanner path in this position.
+If the output filesystem disallows execution or your Linux architecture needs a different scanner, add the absolute path to a trusted Gitleaks executable outside Magento after the output directory or the optional URL arguments. The standalone PHP source requires the scanner path.
 
-The version 2 receipt records HTTP statuses in `storefrontReachability`. For a page to appear in `storefrontChecks`, the application response must supply both `X-MageLens-Store-Code` and `X-MageLens-Page-Type` from the resolved storefront request. Use `homepage`, `pdp` and `plp` for the expected page types. Emit these headers only on the pages they describe, including on correctly scoped cache hits. Missing evidence leaves the page recorded as HTTP reachability. Conflicting or duplicate evidence blocks export. The receipt omits URLs and response content. Booting the archive with disposable services requires a separate rehearsal.
+The version 2 receipt records HTTP statuses in `storefrontReachability`. SecureDelegate adds the selected store code when Magento supports store codes in URLs. Each automatic probe must return `X-MageLens-Store-Code` for the selected view if active views span multiple websites or store groups, or if multiple views are active and store codes are disabled. This applies to homepage overrides as well. The application can also supply `X-MageLens-Page-Type` with `homepage`, `pdp` or `plp` to record the page's identity in `storefrontChecks`. Supply these headers from the resolved storefront request, including correctly scoped cache hits. Conflicting or duplicate evidence blocks export. The receipt omits URLs and response content. Booting the archive with disposable services requires a separate rehearsal.
 
 The exporter collects installed runtime files from `vendor/` and the allowlisted Magento code, theme, entry point and setup paths. It checks production package versions against the lockfile. Both generated Composer maps must agree, register the eager autoload files declared by the root and production packages, and reference only staged files. Production maps generated by `composer dump-autoload --no-dev` are supported when development packages are still installed. If the generated loader requires `platform_check.php`, the ZIP must include it. [Composer autoload command](https://getcomposer.org/doc/03-cli.md#dump-autoload-dumpautoload)
 
-The exporter reconstructs `app/etc/config.php` from literal module flags, routing IDs and codes, and a limited set of typed shopping settings. Supply database-only or other effective configuration separately through the reviewed store profile. The exporter never connects to the database or runs Composer, Git or Magento code directly. It excludes Git metadata at every depth, `auth.json`, `env.php`, dotenv files, dumps, logs, sessions, test fixtures, cache and generated output, and media uploads. It rejects links, external Composer package paths, unsupported binary formats and credential findings. Scanning is mandatory and runs locally. Scanner output stays private. No upload is performed.
+The exporter reconstructs `app/etc/config.php` from literal module flags, routing IDs and codes, and a limited set of typed shopping settings. Automatic discovery can supply routing scopes from the database when they are missing from the deployed config. Supply any other effective shopping settings through the reviewed store profile. The export excludes the database connection, storefront URLs, Git metadata, `auth.json`, `env.php`, dotenv files, dumps, logs, sessions, test fixtures, cache, generated output and media uploads. SecureDelegate reads deployment files as data and performs all scanning locally.
 
-Review `manifest.json` for the file list and per-file hashes before sending `snapshot.zip`. The ZIP contains `magelens-snapshot.json` with the selected store view and the local probe results. The manifest and checksum files stay with your local review. Verify the archive with `sha256sum -c snapshot.zip.sha256` from the output directory. Reports identify suspected files by inventory position or by a SHA-256 of their relative path, so a path containing a credential cannot be printed. For a known relative path, compute its diagnostic hash with `printf '%s' 'vendor/package/file.php' | sha256sum`. Findings and scanner errors prevent publication. Remove sensitive material from the local build and export again. Secret scanning detects known patterns and cannot establish the absence of arbitrary secrets embedded in code or static assets. Review custom source and assets before transfer.
+SecureDelegate omits known non-runtime documentation and development files with example credentials, the MageRun CLI and its launcher, and verified optional WebP encoders. A restored store that uses WebP conversion needs a system encoder or another configured converter. The exporter materializes the known phpDB documentation link as a regular file. It retains reviewed runtime source byte for byte and validates each harmless finding against the specific file digest, rule and location. Other links and unsupported binary content block the export. [Mage-OS 4 findings and upstream references](https://github.com/MageLens/SecureDelegate/issues/6)
+
+Review `manifest.json` for the file list, hashes, omissions and reviewed findings before sharing `snapshot.zip`. Verify the archive with `sha256sum -c snapshot.zip.sha256` from the output directory. The ZIP carries the store code and probe results. Keep the manifest and checksum files for local review.
+
+Unresolved findings block publication and produce a redacted `findings.json` inside a private directory next to the intended output. It lists every location, rule, source line and SHA-256 of the relative path. The report leaves out matched text and source excerpts. If a filename is flagged, use `private-filenames.json` in the same directory to look up its path by SHA-256. Keep that lookup local because it contains the flagged filenames. Review the reported files, replace any credentials with dummy values in the export build and rerun. Secret scanning detects known patterns. Review custom source and assets before transfer.
 
 ## Mask selected names locally
 
@@ -70,8 +64,6 @@ From the Magento root, run the usual export command with `--preview-names` and r
 
 ```sh
 php "$phar" default /path/to/new-snapshot \
-  https://shop.example.test/ https://shop.example.test/fixture-product.html \
-  https://shop.example.test/fixture-category.html \
   --preview-names /private/names.json < /private/snapshot.key
 ```
 
@@ -105,7 +97,9 @@ MAGELENS_SNAPSHOT_GITLEAKS=/absolute/path/to/gitleaks \
 python3 store-snapshot.test.py -v
 ```
 
-Run the same suite with PHP 8.3, 8.4, 8.5 and 8.6 when qualifying a change to the exporter. Rehearsing an exported build requires the reviewed archive, a disposable database with synthetic fixtures and a storefront smoke check.
+Run the same suite with PHP 8.3, 8.4, 8.5 and 8.6 when qualifying a change to the exporter. To rehearse the exported build, extract the reviewed ZIP and supply a local `app/etc/env.php` for disposable services with synthetic fixtures. Run `php bin/magento app:config:import --no-interaction` to synchronize the exported configuration before checking the homepage, product detail page and category listing page.
+
+CI runs the additional storefront discovery tests against a disposable MariaDB database and checks the Mage-OS cases with pinned upstream fixture files. For the same tests locally, set `MAGELENS_SNAPSHOT_TEST_MYSQL_HOST` to a disposable server with the `snapshot` test database and `snapshot` test user with password `snapshot-test`. Set `MAGELENS_SNAPSHOT_UPSTREAM_FIXTURE` to an installed Mage-OS 4 build matching issue #6 or a fixture directory with the pinned files fetched by the release workflow.
 
 To build and test the PHAR locally, use `bash`, `curl`, `tar` and `sha256sum` to download and verify the bundled Gitleaks binaries, then build with PHP. Use the extracted executable for the external-scanner tests (`x64` below, or `arm64` on ARM64).
 
@@ -118,4 +112,4 @@ MAGELENS_SNAPSHOT_GITLEAKS="$work/gitleaks/gitleaks-linux-x64" \
 
 ## Publishing
 
-Publish a GitHub Release from a tag such as `v1.0.0` or `v1.1.0-rc.1`. The release workflow builds from that tag's commit, tests the PHAR, publishes it as an OCI artifact at `ghcr.io/magelens/securedelegate:<tag>` in GitHub Packages, and attaches the same PHAR to the release. For the first PHAR release, use `v1.0.0` to match the quick start.
+Publish a GitHub Release from a tag such as `v1.0.0` or `v1.1.0-rc.1`. The release workflow builds from that tag's commit, tests the PHAR, publishes it as an OCI artifact at `ghcr.io/magelens/securedelegate:<tag>` in GitHub Packages, and attaches the same PHAR to the release.

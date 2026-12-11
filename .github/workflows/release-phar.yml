@@ -16,6 +16,17 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_DATABASE: snapshot
+          MARIADB_USER: snapshot
+          MARIADB_PASSWORD: snapshot-test
+          MARIADB_RANDOM_ROOT_PASSWORD: 'yes'
+        ports:
+          - 3306:3306
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=5s --health-retries=12
     outputs:
       phar: ${{ steps.version.outputs.phar }}
     steps:
@@ -39,17 +50,38 @@ jobs:
       - uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc # 2.37.1
         with:
           php-version: '8.3'
-          extensions: curl, fileinfo, phar, sodium, tokenizer, zip, zlib
+          extensions: curl, fileinfo, pdo_mysql, phar, sodium, tokenizer, zip, zlib
           coverage: none
       - name: Download the bundled Gitleaks binaries
         run: |
           bash download-gitleaks.sh "$RUNNER_TEMP/gitleaks-bundle"
+      - name: Fetch pinned Mage-OS regression fixtures
+        run: |
+          fixture="$RUNNER_TEMP/mageos-fixture"
+          fetch() {
+            mkdir -p "$(dirname "$fixture/vendor/$2")"
+            curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/$1" -o "$fixture/vendor/$2"
+          }
+          fetch mage-os/mageos-magento2/4.0.0/lib/internal/Magento/Framework/Config/ConfigOptionsListConstants.php \
+            mage-os/framework/Config/ConfigOptionsListConstants.php
+          fetch phpseclib/phpseclib/527959f6f26591d532c07cf1c426585ef7279fa9/phpseclib/Crypt/Common/Formats/Keys/OpenSSH.php \
+            phpseclib/phpseclib/phpseclib/Crypt/Common/Formats/Keys/OpenSSH.php
+          fetch DeepL/deepl-php/119bcdf81a20ba1d2dc0f91fe3b373cb21fe68d6/src/TranslatorOptions.php \
+            deeplcom/deepl-php/src/TranslatorOptions.php
+          fetch netz98/n98-magerun2-dist/c8e7c541b77af8d5c6a93c3679a72cd27f208b1c/n98-magerun2 n98/magerun2-dist/n98-magerun2
+          mkdir -p "$fixture/vendor/rosell-dk/webp-convert"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://codeload.github.com/rosell-dk/webp-convert/tar.gz/bce87de61cff098e899a91960f9fdb08e8867194 |
+            tar -xz -C "$fixture/vendor/rosell-dk/webp-convert" --strip-components=1 \
+              --wildcards '*/src/Convert/Converters/Binaries/cwebp-*'
       - name: Build and smoke-test the PHAR
         env:
           PHAR: ${{ steps.version.outputs.phar }}
         run: |
           php -d phar.readonly=0 build-phar.php "$PHAR" "$RUNNER_TEMP/gitleaks-bundle"
           MAGELENS_SNAPSHOT_GITLEAKS="$RUNNER_TEMP/gitleaks-bundle/gitleaks-linux-x64" \
+            MAGELENS_SNAPSHOT_TEST_MYSQL_HOST=127.0.0.1 \
+            MAGELENS_SNAPSHOT_UPSTREAM_FIXTURE="$RUNNER_TEMP/mageos-fixture" \
             MAGELENS_SNAPSHOT_PHAR="$PHAR" python3 store-snapshot.test.py -v
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name == 'release'
