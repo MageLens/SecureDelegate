@@ -86,7 +86,7 @@ final class StoreSnapshot
         return [$parts['scheme'] . '://' . strtolower($parts['host']) . ':' . $port, rtrim($decoded, '/') ?: '/'];
     }
 
-    private static function storefront(string $store, array $urls): array
+    private static function storefront(string $store, array $urls, bool $requiresStoreIdentity = false): array
     {
         $endpoints = array_map(self::url(...), $urls);
         if (count(array_unique(array_column($endpoints, 0))) !== 1 || count(array_unique(array_column($endpoints, 1))) !== 3) {
@@ -130,6 +130,9 @@ final class StoreSnapshot
             $servedPage = $evidence['x-magelens-page-type'] ?? null;
             if (($servedStore !== null && $servedStore !== $store) || ($servedPage !== null && $servedPage !== $page)) {
                 throw new SnapshotError("Storefront {$page} response identified a different store or page type, or supplied ambiguous evidence.");
+            }
+            if ($requiresStoreIdentity && $servedStore === null) {
+                throw new SnapshotError("Storefront {$page} requires store identity evidence. Enable store codes in storefront URLs or return X-MageLens-Store-Code from the resolved storefront request.");
             }
             $receipt['storefrontReachability'][$page] = $status;
             if ($servedStore === $store && $servedPage === $page) {
@@ -261,21 +264,35 @@ REGEX;
         }
     }
 
-    private static function composerFields(mixed $value, string $file): void
+    private function checkComposerCredentials(int $id, string $bytes): void
     {
-        if (is_string($value)) {
-            $decoded = rawurldecode($value);
+        // JSON has already been validated. Keep the token offsets so decoded strings have source lines.
+        $strings = <<<'REGEX'
+~"(?:[^"\\]++|\\.)*+"(\s*:\s*)?~
+REGEX;
+        $line = 1;
+        $offset = 0;
+        while (($found = preg_match($strings, $bytes, $match, PREG_OFFSET_CAPTURE, $offset)) === 1) {
+            [$token, $start] = $match[0];
+            $line += substr_count($bytes, "\n", $offset, $start - $offset);
+            $offset = $start + strlen($token);
+            if (isset($match[1])) {
+                [$separator, $end] = $match[1];
+                $key = json_decode(substr($bytes, $start, $end - $start), flags: JSON_THROW_ON_ERROR);
+                if (preg_match('~\A(?:headers?|http-basic|bearer|github-oauth|gitlab-oauth|gitlab-token|bitbucket-oauth|authorization|proxy-authorization|x-api-key|cookie|password|api[-_]?key|client[-_]?secret|access[-_]?token|private[-_]?key)\z~iD', $key)
+                    && preg_match('~\G(?:null|""|\[\s*\]|\{\s*\})~', $bytes, offset: $offset) !== 1) {
+                    $this->credentialFindings[] = [$id, $line, 'composer-credential-field', false];
+                }
+                $line += substr_count($separator, "\n");
+                continue;
+            }
+            $decoded = rawurldecode(json_decode($token, flags: JSON_THROW_ON_ERROR));
             if (preg_match('~(?:https?|ftp)://[^\s/"\'<>]+@|[?&#](?:access[_-]?token|auth|token|key|password|signature|secret|api[_-]?key)=|\A(?:authorization|proxy-authorization|x-api-key|cookie)\s*:~i', $decoded)) {
-                throw new SnapshotError("Credential-bearing URL or header in Composer {$file} metadata.");
+                $this->credentialFindings[] = [$id, $line, 'composer-credential-url-or-header', false];
             }
         }
-        if (is_array($value)) {
-            foreach ($value as $key => $child) {
-                if ($child !== null && $child !== '' && $child !== [] && preg_match('~\A(?:headers?|http-basic|bearer|github-oauth|gitlab-oauth|gitlab-token|bitbucket-oauth|authorization|proxy-authorization|x-api-key|cookie|password|api[-_]?key|client[-_]?secret|access[-_]?token|private[-_]?key)\z~iD', (string) $key)) {
-                    throw new SnapshotError("Credential field in Composer {$file} metadata.");
-                }
-                self::composerFields($child, $file);
-            }
+        if ($found === false) {
+            throw new SnapshotError('The Composer credential check did not complete cleanly.');
         }
     }
 
@@ -293,11 +310,10 @@ REGEX;
         $this->entries[$id] = ['path' => $path, 'bytes' => strlen($bytes), 'sha256' => hash('sha256', $bytes), 'mode' => $mode];
         $file = basename($path);
         if (in_array($file, self::COMPOSER, true)) {
-            $data = json_decode($bytes, true, 128);
-            if (!is_array($data)) {
+            if (!is_array(json_decode($bytes, true, 128))) {
                 throw new SnapshotError("Invalid Composer {$file} metadata.");
             }
-            self::composerFields($data, $file);
+            $this->checkComposerCredentials($id, $bytes);
         }
         $this->checkCredentialLiterals($id, $bytes, false);
         $this->checkCredentialLiterals($id, $path, true);
@@ -396,7 +412,7 @@ REGEX;
         $this->write('scan.toml', "[extend]\nuseDefault = true\n");
         $this->write('ignore', '');
         $command = [$this->scanner, 'dir', 'scan', '--config', 'scan.toml', '--gitleaks-ignore-path', 'ignore',
-            '--ignore-gitleaks-allow', '--redact=100', '--exit-code=42', '--log-level=error', '--no-banner',
+            '--ignore-gitleaks-allow', '--redact=100', '--exit-code=42', '--log-level=warn', '--no-color', '--no-banner',
             '--timeout=600', '--max-decode-depth=2', '--report-format=template', '--report-template=report.tmpl', '--report-path=findings'];
         // Never write match text, excerpts or file contents to the report.
         $this->write('report.tmpl', '{{range .}}{{.File}}:{{.StartLine}}:{{.StartColumn}}:{{.EndLine}}:{{.EndColumn}}:{{.RuleID}}{{"\n"}}{{end}}');
@@ -406,10 +422,24 @@ REGEX;
             throw new SnapshotError('Cannot start the required secret scanner.');
         }
         $status = proc_close($process);
-        if (!in_array($status, [0, 42], true) || filesize($this->work . '/scanner.log') !== 0) {
-            throw new SnapshotError('Secret scanning did not complete cleanly. Check that the supplied Gitleaks installation supports the documented options.');
+        $log = file_get_contents($this->work . '/scanner.log', false, null, 0, 4096);
+        // Gitleaks can exit successfully after skipped-file warnings. Accept only its exact findings summary.
+        $summary = $status === 42 && $log !== false
+            && preg_match('~\A[0-9]{1,2}:[0-9]{2}(?:AM|PM) WRN leaks found: ([1-9][0-9]*)\n\z~D', $log, $match) === 1;
+        if (($status !== 0 || $log !== '') && !$summary) {
+            $message = 'Secret scanning did not complete cleanly.';
+            // Report the hashed location for read failures without printing scanner log text or filenames.
+            if ($log !== false && preg_match('~ WRN skipping file:[^\r\n]* path=(?:scan/)?([1-9][0-9]*|paths)\.txt(?:\n|\z)~', $log, $warning)) {
+                $entry = $this->entries[(int) $warning[1]] ?? null;
+                if ($entry !== null) {
+                    $message .= " Gitleaks skipped snapshot entry {$warning[1]} (path SHA-256 " . hash('sha256', $entry['path']) . ').';
+                } elseif ($warning[1] === 'paths') {
+                    $message .= ' Gitleaks skipped the filename inventory.';
+                }
+            }
+            throw new SnapshotError($message . ' Confirm the selected files can be read and rerun with the documented Gitleaks version.');
         }
-        $findings = $status === 42 ? $this->scannerFindings() : [];
+        $findings = $summary ? $this->scannerFindings((int) $match[1]) : [];
         if ($findings !== [] || $this->credentialFindings !== []) {
             $report = $this->publishFindings([...$this->credentialFindings, ...$findings]);
             $message = $findings === [] ? 'Possible credential blocked the snapshot.' : 'Secret scanner blocked the snapshot.';
@@ -417,7 +447,7 @@ REGEX;
         }
     }
 
-    private function scannerFindings(): array
+    private function scannerFindings(int $expectedRows): array
     {
         $report = @fopen($this->work . '/findings', 'rb');
         if ($report === false) {
@@ -454,7 +484,7 @@ REGEX;
                 }
                 $findings[] = [$id, $line, $rule, false];
             }
-            if (!feof($report) || $rows === 0) {
+            if (!feof($report) || $rows !== $expectedRows) {
                 throw new SnapshotError('Secret scanner blocked the snapshot and did not provide a complete findings report.');
             }
         } finally {
@@ -755,15 +785,16 @@ REGEX;
         $probes = $urls === null ? null : self::storefront($store, $urls);
         $config = $this->read($configPath, $configInfo);
         $scopes = null;
+        $requiresStoreIdentity = false;
         if ($urls === null) {
             require __DIR__ . '/store-snapshot-catalog.php';
             $environment = 'app/etc/env.php';
-            [$store, $urls, $scopes] = SnapshotCatalog::discover(
+            [$store, $urls, $scopes, $requiresStoreIdentity] = SnapshotCatalog::discover(
                 $this->read($environment, $this->inspect($environment, true)), $config, $store, $home,
             );
         }
         $exportConfig = SnapshotConfig::export($config, $store, $scopes);
-        $probes ??= self::storefront($store, $urls);
+        $probes ??= self::storefront($store, $urls, $requiresStoreIdentity);
         $this->stage($configPath, $exportConfig, 0644);
         foreach (array_unique([...self::REQUIRED, ...self::OPTIONAL, ...self::TREES]) as $path) {
             if (str_starts_with($path, 'vendor/')) {
@@ -776,10 +807,10 @@ REGEX;
                 throw new SnapshotError('A required Magento or Composer file was not staged. Use a stable, complete installed build.');
             }
         }
-        $this->checkComposer();
         $receipt = ['version' => 2, 'storeCode' => $store, 'phpVersion' => PHP_VERSION, ...$probes];
         $this->stage('magelens-snapshot.json', json_encode($receipt, JSON_THROW_ON_ERROR) . "\n", 0644);
         $this->scan();
+        $this->checkComposer();
         if ($names === null) {
             $this->archive($receipt);
             return $this->work . '/result';
@@ -835,12 +866,12 @@ REGEX;
                 throw new SnapshotError('The masking rules change a required snapshot path.');
             }
         }
+        $masked->scan();
         $masked->checkComposer();
         $maskedConfig = $masked->stagedBytes('app/etc/config.php');
         if (SnapshotConfig::export($maskedConfig, $maskedReceipt['storeCode']) !== $maskedConfig) {
             throw new SnapshotError('The masking rules change the snapshot configuration schema or its supported settings.');
         }
-        $masked->scan();
         $names->preview();
         if (!$preview) {
             $masked->archive($maskedReceipt);

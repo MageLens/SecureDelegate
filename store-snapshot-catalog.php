@@ -31,9 +31,14 @@ final class SnapshotCatalog
             $connection->beginTransaction();
             $catalog = new self($connection, $prefix);
             $selected = $catalog->store($store);
-            $urls = $catalog->urls($selected, $env, $config, $home);
+            [$urls, $usesStoreCode] = $catalog->urls($selected, $env, $config, $home);
+            // A web server can select a different default view for an unscoped URL.
+            $requiresStoreIdentity = !$usesStoreCode && (bool) $catalog->select(
+                'SELECT 1 FROM {prefix}store WHERE store_id > 0 AND is_active = 1 AND store_id <> ? LIMIT 1',
+                [$selected['store_id']],
+            )->fetchColumn();
             $scopes = isset($config['scopes']['stores'][$selected['code']]) ? null : $catalog->scopes();
-            return [$selected['code'], $urls, $scopes];
+            return [$selected['code'], $urls, $scopes, $requiresStoreIdentity];
         } catch (PDOException) {
             throw new SnapshotError('Cannot read the installed Magento database. Run SecureDelegate where app/etc/env.php can connect to it.');
         }
@@ -121,9 +126,11 @@ final class SnapshotCatalog
         foreach ($configRows as $row) {
             $database[$row['scope']][$row['path']] = $row['value'];
         }
-        $setting = static function (string $path) use ($store, $env, $config, $database): string {
+        $setting = static function (string $path, bool $defaultOnly = false) use ($store, $env, $config, $database): string {
             [$section, $group, $field] = explode('/', $path);
-            foreach (['stores' => $store['code'], 'websites' => $store['website_code'], 'default' => null] as $scope => $code) {
+            $scopes = $defaultOnly ? ['default' => null]
+                : ['stores' => $store['code'], 'websites' => $store['website_code'], 'default' => null];
+            foreach ($scopes as $scope => $code) {
                 $key = 'CONFIG__' . strtoupper($scope . '__' . ($code === null ? '' : $code . '__')
                     . str_replace('/', '__', $path));
                 $overridden = getenv($key);
@@ -138,21 +145,51 @@ final class SnapshotCatalog
             }
             return '';
         };
-        $secure = $home === null ? $setting('web/secure/use_in_frontend') === '1' : str_starts_with($home, 'https://');
-        $protocol = $secure ? 'secure' : 'unsecure';
-        $base = $home ?? $setting("web/$protocol/base_url");
-        $link = $home === null ? $setting("web/$protocol/base_link_url") : '';
-        $link = rtrim(str_replace('{{' . $protocol . '_base_url}}', rtrim($base, '/') . '/', $link ?: $base), '/') . '/';
+        $base = $link = $home;
+        if ($home === null) {
+            $protocol = $setting('web/secure/use_in_frontend') === '1' ? 'secure' : 'unsecure';
+            $baseValues = [
+                'unsecure' => $setting('web/unsecure/base_url') ?: '{{base_url}}',
+                'secure' => $setting('web/secure/base_url') ?: '{{unsecure_base_url}}',
+            ];
+            $placeholder = '{{' . $protocol . '_base_url}}';
+            $base = self::resolveUrlSetting($placeholder, $baseValues);
+            $link = self::resolveUrlSetting($setting("web/$protocol/base_link_url") ?: $placeholder, $baseValues);
+        }
+        // Magento's request router reads Add Store Code to URLs at the default scope.
+        $usesStoreCode = $setting('web/url/use_store', true) === '1';
+        $storePath = $store['code'] . '/';
+        $link = rtrim($link, '/') . '/';
+        if ($home !== null && $usesStoreCode && str_ends_with($link, '/' . $storePath)) {
+            $link = substr($link, 0, -strlen($storePath));
+        }
         if ($setting('web/seo/use_rewrites') !== '1' && !str_ends_with($link, '/index.php/')) {
             $link .= 'index.php/';
         }
-        if ($setting('web/url/use_store') === '1' && !str_ends_with($link, '/' . $store['code'] . '/')) {
-            $link .= $store['code'] . '/';
+        if ($usesStoreCode) {
+            $link .= $storePath;
         }
-        $homepage = $home ?? ($setting('web/url/use_store') === '1' ? $link : rtrim($base, '/') . '/');
-        return ['homepage' => $homepage,
+        $homepage = $usesStoreCode ? $link : ($home ?? rtrim($base, '/') . '/');
+        return [['homepage' => $homepage,
             'pdp' => $link . 'catalog/product/view/id/' . $this->product($store) . '/',
-            'plp' => $link . 'catalog/category/view/id/' . $this->category($store) . '/'];
+            'plp' => $link . 'catalog/category/view/id/' . $this->category($store) . '/'], $usesStoreCode];
+    }
+
+    private static function resolveUrlSetting(string $value, array $baseValues): string
+    {
+        $resolved = [];
+        while (preg_match('~\A\{\{(unsecure|secure)_base_url\}\}~', $value, $match) === 1) {
+            [$placeholder, $protocol] = $match;
+            if (isset($resolved[$protocol])) {
+                break;
+            }
+            $resolved[$protocol] = true;
+            $value = rtrim($baseValues[$protocol], '/') . '/' . ltrim(substr($value, strlen($placeholder)), '/');
+        }
+        if (str_contains($value, '{{')) {
+            throw new SnapshotError('Cannot resolve the Magento storefront base URL. Supply the homepage override to identify the installed storefront.');
+        }
+        return $value;
     }
 
     private function product(array $store): int
