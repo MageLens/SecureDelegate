@@ -120,7 +120,7 @@ final class SnapshotConfig
         return $result;
     }
 
-    private static function config(string $source): array
+    public static function parse(string $source): array
     {
         $parser = new self($source);
         $parser->expect(T_OPEN_TAG);
@@ -167,9 +167,12 @@ final class SnapshotConfig
         return $selected;
     }
 
-    public static function export(string $source, string $store): string
+    public static function export(string $source, string $store, ?array $databaseScopes = null): string
     {
-        $config = self::config($source);
+        $config = self::parse($source);
+        if ($databaseScopes !== null) {
+            $config['scopes'] = $databaseScopes;
+        }
         $output = ['modules' => []];
         foreach ((array) ($config['modules'] ?? []) as $name => $enabled) {
             if (!preg_match('/\A[A-Za-z][A-Za-z0-9]{0,62}_[A-Za-z0-9_]{1,96}\z/D', (string) $name)

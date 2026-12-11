@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import pty
 import re
 import shlex
 import shutil
@@ -20,6 +19,8 @@ COLLECTOR = Path(__file__).with_name('store-snapshot.php').resolve()
 PHP = os.environ.get('MAGELENS_SNAPSHOT_PHP') or shutil.which('php')
 SCANNER = os.environ.get('MAGELENS_SNAPSHOT_GITLEAKS') or shutil.which('gitleaks')
 PHAR = os.environ.get('MAGELENS_SNAPSHOT_PHAR')
+UPSTREAM = os.environ.get('MAGELENS_SNAPSHOT_UPSTREAM_FIXTURE')
+MYSQL_HOST = os.environ.get('MAGELENS_SNAPSHOT_TEST_MYSQL_HOST')
 if PHAR and not (PHP and SCANNER and Path(PHAR).is_file()):
     raise RuntimeError('Packaged CLI tests require PHP, Gitleaks and an existing PHAR')
 EXPORTER = [PHP, str(Path(PHAR).resolve() if PHAR else COLLECTOR)]
@@ -128,33 +129,85 @@ return array(
     def urls(self):
         return [f'http://127.0.0.1:{self.server.server_port}{path}' for path in self.server.pages]
 
-    @unittest.skipUnless(PHAR, 'Requires the packaged PHAR')
-    def test_guided_export_uses_bundled_scanner_and_prints_output(self):
-        for cwd, build_answers in ((self.root, ['']), (self.root.parent, ['missing', str(self.root)])):
-            with self.subTest(cwd=cwd):
-                terminal, stdin = pty.openpty()
-                self.addCleanup(os.close, terminal)
-                self.addCleanup(os.close, stdin)
-                answers = [*build_answers, '', '', *self.urls()]
-                os.write(terminal, ('\n'.join(answers) + '\n').encode())
-                prior = set(self.root.parent.glob('securedelegate-*'))
-                result = subprocess.run(EXPORTER, cwd=cwd, stdin=stdin, text=True, capture_output=True,
-                                        env={**os.environ, 'HOME': str(self.root.parent)}, timeout=60)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.count('Magento build directory'), len(build_answers))
-                self.assertEqual(result.stdout.count('Homepage URL'), 2)
-                self.assertIn('Product detail page URL', result.stdout)
-                self.assertIn('Category listing page URL', result.stdout)
-                (output,) = set(self.root.parent.glob('securedelegate-*')) - prior
-                self.assertIn(str(output / 'snapshot.zip'), result.stdout)
-                self.assertEqual(output.stat().st_mode & 0o777, 0o700)
-                self.assertEqual(set(path.name for path in output.iterdir()),
-                                 {'manifest.json', 'snapshot.zip', 'snapshot.zip.sha256'})
-                with zipfile.ZipFile(output / 'snapshot.zip') as archive:
-                    receipt = json.loads(archive.read('magelens-snapshot.json'))
-                    self.assertEqual(receipt['storeCode'], 'default')
-                    self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
-                self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
+    @unittest.skipUnless(MYSQL_HOST, 'Requires the isolated storefront MySQL fixture')
+    def test_discovers_and_probes_storefront_without_input(self):
+        prefix = 'sd_' + os.urandom(5).hex() + '_'
+        home, pdp, plp = '/store/', '/store/index.php/catalog/product/view/id/13/', '/store/index.php/catalog/category/view/id/5/'
+        self.server.pages = {url: (200, 'text/html', b'<html>storefront</html>') for url in (home, pdp, plp)}
+        # A non-default ID, conflicting scopes, a distinct website and prefixed tables.
+        schema = self.put('catalog.sql', f"""
+CREATE TABLE {prefix}store (store_id INT, website_id INT, group_id INT, code VARCHAR(32), is_active INT, sort_order INT);
+CREATE TABLE {prefix}store_website (website_id INT, code VARCHAR(32), default_group_id INT, is_default INT, sort_order INT);
+CREATE TABLE {prefix}store_group (group_id INT, code VARCHAR(32), website_id INT, default_store_id INT, root_category_id INT);
+CREATE TABLE {prefix}core_config_data (scope VARCHAR(12), scope_id INT, path VARCHAR(80), value TEXT);
+CREATE TABLE {prefix}eav_entity_type (entity_type_id INT, entity_type_code VARCHAR(32));
+CREATE TABLE {prefix}eav_attribute (attribute_id INT, entity_type_id INT, attribute_code VARCHAR(32));
+CREATE TABLE {prefix}catalog_product_entity (entity_id INT);
+CREATE TABLE {prefix}catalog_product_website (product_id INT, website_id INT);
+CREATE TABLE {prefix}catalog_product_entity_int (entity_id INT, attribute_id INT, store_id INT, value INT);
+CREATE TABLE {prefix}catalog_category_entity (entity_id INT, path VARCHAR(32));
+CREATE TABLE {prefix}catalog_category_entity_int LIKE {prefix}catalog_product_entity_int;
+CREATE TABLE {prefix}url_rewrite (entity_type VARCHAR(32), entity_id INT, store_id INT, request_path VARCHAR(255));
+INSERT INTO {prefix}store VALUES (1, 1, 1, 'other', 1, 0), (7, 2, 2, 'default', 1, 0);
+INSERT INTO {prefix}store_website VALUES (1, 'other', 1, 0, 0), (2, 'main', 2, 1, 0);
+INSERT INTO {prefix}store_group VALUES (1, 'other', 1, 1, 3), (2, 'main', 2, 7, 2);
+INSERT INTO {prefix}core_config_data VALUES
+  ('default', 0, 'web/unsecure/base_url', 'http://example.invalid/'),
+  ('websites', 2, 'web/unsecure/base_url', '{self.urls()[0]}'),
+  ('stores', 7, 'web/seo/use_rewrites', '0');
+INSERT INTO {prefix}eav_entity_type VALUES (3, 'catalog_category'), (4, 'catalog_product');
+INSERT INTO {prefix}eav_attribute VALUES (1, 4, 'status'), (2, 4, 'visibility'), (3, 3, 'is_active');
+INSERT INTO {prefix}catalog_product_entity VALUES (11), (12), (13), (14), (15);
+INSERT INTO {prefix}catalog_product_website VALUES (11, 2), (12, 2), (13, 2), (14, 1), (15, 2);
+INSERT INTO {prefix}catalog_product_entity_int VALUES
+ (11, 1, 0, 1), (11, 1, 7, 2), (11, 2, 0, 4), (12, 1, 0, 1), (12, 2, 0, 4),
+ (13, 1, 0, 2), (13, 1, 7, 1), (13, 2, 0, 4), (14, 1, 0, 1), (14, 2, 0, 4),
+ (15, 1, 0, 1), (15, 2, 0, 1);
+INSERT INTO {prefix}catalog_category_entity VALUES (2, '1/2'), (3, '1/3'), (4, '1/2/4'),
+ (5, '1/2/5'), (6, '1/2/6'), (7, '1/2/7'), (8, '1/3/8'), (9, '1/2/7/9');
+INSERT INTO {prefix}catalog_category_entity_int VALUES (2, 3, 0, 1), (3, 3, 0, 1), (4, 3, 0, 1),
+ (5, 3, 0, 0), (5, 3, 7, 1), (6, 3, 0, 1), (7, 3, 0, 1), (7, 3, 7, 0), (8, 3, 0, 1), (9, 3, 0, 1);
+INSERT INTO {prefix}url_rewrite VALUES ('product', 12, 7, 'product.html'),
+ ('category', 4, 7, 'category.html'), ('custom', 0, 7, 'catalog/category/view/id/6');
+""")
+        connection = {'host': MYSQL_HOST, 'dbname': 'snapshot', 'username': 'snapshot', 'password': 'snapshot-test'}
+        php_connection = ', '.join(f"'{key}' => '{value}'" for key, value in connection.items())
+        self.put('app/etc/env.php', f"<?php return ['db' => ['table_prefix' => '{prefix}', "
+                 f"'connection' => ['default' => [{php_connection}]]], 'crypt' => ['key' => '{CANARY}']];")
+        config = self.root / 'app/etc/config.php'
+        config.write_text(config.read_text().replace("'store_id' => '1'", "'store_id' => '7'"))
+        mysql = [PHP, '-r', '$d = new PDO($argv[1], "snapshot", "snapshot-test"); '
+                 '$d->exec(file_get_contents($argv[2]));', f'mysql:host={MYSQL_HOST};dbname=snapshot', str(schema)]
+        subprocess.run(mysql, capture_output=True, check=True)
+        arguments = [] if PHAR else ['default', str(self.output), SCANNER]
+        result = subprocess.run([*EXPORTER, *arguments], cwd=self.root, stdin=subprocess.DEVNULL,
+                                text=True, capture_output=True, env={**os.environ, 'HOME': str(self.root.parent)}, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests, [home, pdp, plp])
+        output = next(self.root.parent.glob('securedelegate-*')) if PHAR else self.output
+        self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+        self.assertIn(str(output / 'snapshot.zip'), result.stdout)
+        with zipfile.ZipFile(output / 'snapshot.zip') as archive:
+            receipt = json.loads(archive.read('magelens-snapshot.json'))
+            self.assertEqual(receipt['storeCode'], 'default')
+            self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
+            self.assertNotIn('app/etc/env.php', archive.namelist())
+        self.assertNotIn(CANARY, result.stdout + result.stderr)
+
+        schema.write_text(f"INSERT INTO {prefix}url_rewrite VALUES "
+                          "('product', 13, 7, 'another-friendly-url.html'), "
+                          "('custom', 0, 7, 'catalog/product/view/id/12/');")
+        subprocess.run(mysql, capture_output=True, check=True)
+        config.write_text("<?php return ['modules' => ['Magento_Store' => 1]];")
+        self.server.requests.clear()
+        fallback_output = self.root.parent / 'fallback'
+        arguments = ['default', str(fallback_output), self.urls()[0], *([] if PHAR else [SCANNER])]
+        result = subprocess.run([*EXPORTER, *arguments], cwd=self.root, stdin=subprocess.DEVNULL,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests, [home, pdp, plp])
+        with zipfile.ZipFile(fallback_output / 'snapshot.zip') as archive:
+            self.assertIn(b"'store_id' => 7", archive.read('app/etc/config.php'))
 
     def blocked(self, result, message):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -877,7 +930,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         path.unlink()
         self.put(f'vendor/private/addon/{marker}.php', '<?php')
         result = self.run_export()
-        self.blocked(result, 'filename at manifest entry')
+        self.blocked(result, 'Secret scanner blocked')
         self.assertNotIn(marker, result.stderr)
 
     def test_blocks_low_entropy_credential_assignments(self):
@@ -885,6 +938,125 @@ echo Acmeline\Badge\Block\Acmeline::html();
         result = self.run_export()
         self.blocked(result, 'Possible credential')
         self.assertNotIn('demo123', result.stderr)
+
+    def test_omits_non_runtime_artifacts_from_staging(self):
+        excluded = ('app/code/Magefan/Blog/postman/rest_collection.json',
+                    'app/code/Yireo/NextGenImages/renovate.json', 'vendor/firebase/php-jwt/README.md')
+        for path in excluded:
+            self.put(path, '<?php $api_secret = "fixture_example";')
+        result = self.run_export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with zipfile.ZipFile(self.output / 'snapshot.zip') as archive:
+            self.assertTrue(set(excluded).isdisjoint(archive.namelist()))
+            self.assertNotIn('omissions.json', archive.namelist())
+        manifest = json.loads((self.output / 'manifest.json').read_text())
+        self.assertTrue(set(excluded).issubset({item['path'] for item in manifest['omissions']}))
+
+    def test_runtime_credential_classes_are_preserved_and_scanned(self):
+        directory = 'vendor/aws/aws-sdk-php/src/Credentials'
+        self.put(f'{directory}/Credentials.php', '<?php namespace Aws\\Credentials; final class Credentials {}')
+        self.put(f'{directory}/credentials.json', CANARY)
+        self.put('pub/index.php', f"<?php require __DIR__ . '/../{directory}/Credentials.php'; "
+                 "echo class_exists('Aws\\Credentials\\Credentials') ? 'ready' : 'missing';")
+        result = self.run_export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        restored = self.root.parent / 'restored'
+        with zipfile.ZipFile(self.output / 'snapshot.zip') as archive:
+            self.assertNotIn(f'{directory}/credentials.json', archive.namelist())
+            archive.extractall(restored)
+        self.assertEqual(subprocess.check_output([PHP, str(restored / 'pub/index.php')], text=True), 'ready')
+        shutil.rmtree(self.output)
+        self.put(f'{directory}/Credentials.php', "<?php $api_secret = 'runtime-secret';")
+        self.blocked(self.run_export(), 'Possible credential')
+
+    @unittest.skipUnless(UPSTREAM, 'Requires the pinned Mage-OS package fixture')
+    def test_stock_dependency_exceptions_and_cli_artifacts(self):
+        files = ['vendor/mage-os/framework/Config/ConfigOptionsListConstants.php',
+                 'vendor/phpseclib/phpseclib/phpseclib/Crypt/Common/Formats/Keys/OpenSSH.php',
+                 'vendor/deeplcom/deepl-php/src/TranslatorOptions.php']
+        artifacts = ['vendor/n98/magerun2-dist/n98-magerun2']
+        encoders = Path(UPSTREAM) / 'vendor/rosell-dk/webp-convert/src/Convert/Converters/Binaries'
+        artifacts += [str(path.relative_to(UPSTREAM)) for path in encoders.glob('cwebp*') if path.is_file()]
+        self.assertEqual(len(artifacts), 10)
+        for path in [*files, *artifacts]:
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(UPSTREAM) / path, target)
+        launcher = 'vendor/bin/n98-magerun2'
+        launcher_file = self.root / launcher
+        launcher_file.parent.mkdir()
+        launcher_file.symlink_to('../n98/magerun2-dist/n98-magerun2')
+        readme = 'vendor/php-db/phpdb/README.md'
+        self.put(readme, 'Package overview\n')
+        doc = 'vendor/php-db/phpdb/docs/book/index.md'
+        (self.root / doc).parent.mkdir(parents=True)
+        (self.root / doc).symlink_to('../../README.md')
+        result = self.run_export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with zipfile.ZipFile(self.output / 'snapshot.zip') as archive:
+            self.assertTrue(set([*artifacts, launcher]).isdisjoint(archive.namelist()))
+            self.assertEqual(archive.read(doc), b'Package overview\n')
+            for path in files:
+                self.assertEqual(archive.read(path), (Path(UPSTREAM) / path).read_bytes())
+        shutil.rmtree(self.output)
+        launcher_file.unlink()
+        self.put(launcher, '<?php include __DIR__ . "/../n98/magerun2-dist/n98-magerun2";')
+        (self.root / doc).unlink()
+        external = self.root.parent / 'external.md'
+        external.write_text(CANARY)
+        (self.root / doc).symlink_to(external)
+        self.blocked(self.run_export(), 'link, special file or indirect path')
+        (self.root / doc).unlink()
+        with (self.root / artifacts[0]).open('ab') as changed:
+            changed.write(b'\x00')
+        self.blocked(self.run_export(), 'Unsupported binary content')
+
+    @unittest.skipUnless(UPSTREAM, 'Requires the pinned Mage-OS package fixture')
+    def test_changed_reviewed_file_blocks_at_same_line_and_on_next_line(self):
+        path = 'vendor/mage-os/framework/Config/ConfigOptionsListConstants.php'
+        original = (Path(UPSTREAM) / path).read_text()
+        constant = 'SODIUM_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES'
+        value = 'A7ZIQfe02Sg0MxLRu4uSGHRxy1Hg76mx'
+        for changed in (original.replace(constant, f"'{value}'"),
+                        original.replace(constant + ';', constant + f";\n    const API_KEY = '{value}';")):
+            self.put(path, changed)
+            result = self.run_export()
+            self.blocked(result, 'Secret scanner blocked')
+            report_path = re.search(r'Review (.+/findings\.json)\.', result.stderr)[1]
+            findings = json.loads(Path(report_path).read_text())['findings']
+            self.assertEqual({row['line'] for row in findings if row['rule'] == 'generic-api-key'},
+                             {178, 179} if 'const API_KEY' in changed else {178})
+            self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_private_report_contains_every_finding_and_hides_sensitive_filenames(self):
+        marker = 'ghp_' + 's1CvOq2HA8VlJfgwK4k8mLi56PtZ91EMSk2Y'
+        paths = [f'app/code/Merchant/Addon/Runtime{i}.php' for i in range(12)]
+        for path in paths:
+            self.put(path, f'<?php\n// {marker}\n')
+        key_path = 'app/code/Merchant/Addon/KeyMaterial.php'
+        key = subprocess.check_output(['openssl', 'genpkey', '-algorithm', 'ED25519'], text=True)
+        self.put(key_path, key)
+        sensitive_path = f'app/code/Merchant/Addon/{marker}.php'
+        self.put(sensitive_path, '<?php')
+        result = self.run_export()
+        self.blocked(result, 'Secret scanner blocked')
+        report_path = Path(re.search(r'Review (.+/findings\.json)\.', result.stderr)[1])
+        self.assertEqual(report_path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(report_path.stat().st_mode & 0o777, 0o600)
+        report = report_path.read_text()
+        self.assertNotIn(marker, report + result.stderr + result.stdout)
+        self.assertNotIn(key.splitlines()[1], report + result.stderr + result.stdout)
+        diagnostics = json.loads(report)
+        findings = diagnostics['findings']
+        for path in paths:
+            self.assertTrue(any(f['path'] == path and f['line'] == 2 and f['rule'] == 'github-pat'
+                                and f['pathSha256'] == hashlib.sha256(path.encode()).hexdigest() for f in findings), path)
+        self.assertTrue(any(f.get('path') == key_path and f['rule'] == 'private-key' for f in findings))
+        self.assertTrue(any(f['pathSha256'] == hashlib.sha256(sensitive_path.encode()).hexdigest()
+                            and 'path' not in f for f in findings))
+        lookup = report_path.with_name(diagnostics['privateFilenameLookup'])
+        self.assertEqual(lookup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(lookup.read_text()), {hashlib.sha256(sensitive_path.encode()).hexdigest(): sensitive_path})
 
     def test_links_and_opaque_files_fail_without_an_export(self):
         outside = self.root.parent / 'outside'

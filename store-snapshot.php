@@ -12,6 +12,7 @@ if (PHP_SAPI !== 'cli') {
 
 final class SnapshotError extends RuntimeException {}
 require __DIR__ . '/store-snapshot-config.php';
+require __DIR__ . '/store-snapshot-mageos.php';
 
 final class StoreSnapshot
 {
@@ -42,13 +43,17 @@ final class StoreSnapshot
     private const MAX_BYTES = 2_000_000_000;
 
     private array $entries = [];
+    private array $omissions = [];
+    private array $credentialFindings = [];
+    private array $reviewedFindings = [];
     private array $caseInsensitivePaths = [];
     private int $bytes = 0;
     private int $visited = 0;
     private finfo $type;
 
     public function __construct(
-        private string $root, private string $work, private string $scanner, private ?string $recoveryKey = null,
+        private string $root, private string $work, private string $scanner, private string $reportPrefix,
+        private ?string $recoveryKey = null,
     )
     {
         $this->type = new finfo(FILEINFO_MIME_TYPE);
@@ -154,6 +159,11 @@ final class StoreSnapshot
         ) === 1;
     }
 
+    private static function excludedPathPart(string $path): bool
+    {
+        return self::prohibited(basename($path)) && SnapshotMageOsArtifacts::runtimeKind($path) === null;
+    }
+
     private function inspect(string $relative, bool $required): ?array
     {
         $path = $this->root;
@@ -173,6 +183,16 @@ final class StoreSnapshot
                 throw new SnapshotError('An installed Magento source path is missing or unreadable.');
             }
             $kind = $info['mode'] & 0170000;
+            if ($kind === 0120000 && $index === array_key_last($parts)) {
+                $target = match ($relative) {
+                    SnapshotMageOsArtifacts::DOC_LINK => '../../README.md',
+                    SnapshotMageOsArtifacts::LAUNCHER => '../n98/magerun2-dist/n98-magerun2',
+                    default => null,
+                };
+                if ($target !== null && readlink($path) === $target) {
+                    return $info;
+                }
+            }
             if (($kind !== 0040000 && ($kind !== 0100000 || $index !== array_key_last($parts)))
                 || ($kind === 0100000 && $info['nlink'] !== 1) || realpath($path) !== $path) {
                 throw new SnapshotError('A selected source path is a link, special file or indirect path. Use a self-contained installed build.');
@@ -217,7 +237,7 @@ final class StoreSnapshot
         }
     }
 
-    private static function secretAssignment(string $bytes): bool
+    private function checkCredentialLiterals(int $id, string $input, bool $filename): void
     {
         $patterns = <<<'REGEX'
 ~-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\r\n]+[A-Za-z0-9+/]{20,}
@@ -226,7 +246,19 @@ final class StoreSnapshot
   \s*(?:=>|=|:)\s*(["'])[a-zA-Z0-9._+/\~@=!?-]{6,}\1
 ~x
 REGEX;
-        return preg_match($patterns, $bytes) !== 0;
+        $count = preg_match_all($patterns, $input, $matches, PREG_OFFSET_CAPTURE);
+        if ($count === false) {
+            throw new SnapshotError('The built-in credential check did not complete cleanly.');
+        }
+        foreach ($matches[0] as [, $offset]) {
+            $line = 1 + substr_count($input, "\n", 0, $offset);
+            $entry = $this->entries[$id];
+            if (!$filename && SnapshotMageOsArtifacts::reviewed($entry['path'], $entry['sha256'], 'credential-literal', (string) $line)) {
+                $this->reviewedFindings[] = ['path' => $entry['path'], 'line' => $line, 'rule' => 'credential-literal'];
+                continue;
+            }
+            $this->credentialFindings[] = [$id, $line, 'credential-literal', $filename];
+        }
     }
 
     private static function composerFields(mixed $value, string $file): void
@@ -257,6 +289,8 @@ REGEX;
             throw new SnapshotError('The selected source exceeds snapshot limits or contains conflicting ZIP paths.');
         }
         $this->caseInsensitivePaths[$lower] = $id;
+        $mode = ($permissions & 0111) ? 0755 : 0644;
+        $this->entries[$id] = ['path' => $path, 'bytes' => strlen($bytes), 'sha256' => hash('sha256', $bytes), 'mode' => $mode];
         $file = basename($path);
         if (in_array($file, self::COMPOSER, true)) {
             $data = json_decode($bytes, true, 128);
@@ -265,10 +299,8 @@ REGEX;
             }
             self::composerFields($data, $file);
         }
-        if (self::secretAssignment($bytes) || self::secretAssignment($path)) {
-            $location = hash('sha256', $path);
-            throw new SnapshotError("Possible credential in snapshot entry {$id} (path SHA-256 {$location}).");
-        }
+        $this->checkCredentialLiterals($id, $bytes, false);
+        $this->checkCredentialLiterals($id, $path, true);
         if ($this->recoveryKey !== null) {
             $hex = bin2hex($this->recoveryKey);
             if (str_contains($bytes, $this->recoveryKey) || stripos($bytes, $hex) !== false || stripos($path, $hex) !== false) {
@@ -299,8 +331,6 @@ REGEX;
         } else {
             $this->write("scan/{$id}.txt", "\n" . $bytes);
         }
-        $mode = ($permissions & 0111) ? 0755 : 0644;
-        $this->entries[$id] = ['path' => $path, 'bytes' => strlen($bytes), 'sha256' => hash('sha256', $bytes), 'mode' => $mode];
     }
 
     private function write(string $path, string $bytes): void
@@ -318,8 +348,34 @@ REGEX;
         if (++$this->visited > self::MAX_ENTRIES * 2 || $depth > 32) {
             throw new SnapshotError('The selected source exceeds traversal limits.');
         }
-        if (($info['mode'] & 0170000) === 0100000) {
-            $this->stage($path, $this->read($path, $info), $info['mode']);
+        $kind = $info['mode'] & 0170000;
+        $expectedKind = SnapshotMageOsArtifacts::runtimeKind($path);
+        if ($expectedKind !== null && $expectedKind !== $kind) {
+            throw new SnapshotError('An installed runtime path has an unexpected file type.');
+        }
+        if (in_array($path, SnapshotMageOsArtifacts::NON_RUNTIME, true) || $path === SnapshotMageOsArtifacts::LAUNCHER) {
+            $this->omissions[] = ['path' => $path, 'reason' => $path === SnapshotMageOsArtifacts::LAUNCHER
+                ? 'Composer launcher for the MageRun CLI' : 'Documentation or development tooling'];
+            return;
+        }
+        if ($kind === 0120000) {
+            // Read only the independently inspected package-local README and archive it as a regular file.
+            $target = SnapshotMageOsArtifacts::DOC_TARGET;
+            $this->stage($path, $this->read($target, $this->inspect($target, true)), 0644);
+            return;
+        }
+        if ($kind === 0100000) {
+            $bytes = $this->read($path, $info);
+            $digest = SnapshotMageOsArtifacts::binaryDigest($path);
+            if ($digest !== null) {
+                if (!hash_equals($digest, hash('sha256', $bytes))) {
+                    throw new SnapshotError('Unsupported binary content (path SHA-256 ' . hash('sha256', $path) . ').');
+                }
+                $this->omissions[] = ['path' => $path, 'reason' => $path === SnapshotMageOsArtifacts::CLI
+                    ? 'MageRun CLI PHAR' : 'Optional bundled WebP encoder'];
+                return;
+            }
+            $this->stage($path, $bytes, $info['mode']);
             return;
         }
         $children = scandir($this->root . '/' . $path);
@@ -327,8 +383,8 @@ REGEX;
             throw new SnapshotError('Cannot list an allowlisted Magento directory.');
         }
         foreach ($children as $name) {
-            if (!self::prohibited($name)) {
-                $relative = $path . '/' . $name;
+            $relative = $path . '/' . $name;
+            if (!self::excludedPathPart($relative) || SnapshotMageOsArtifacts::binaryDigest($relative) !== null) {
                 $this->walk($relative, $this->inspect($relative, true), $depth + 1);
             }
         }
@@ -340,37 +396,108 @@ REGEX;
         $this->write('scan.toml', "[extend]\nuseDefault = true\n");
         $this->write('ignore', '');
         $command = [$this->scanner, 'dir', 'scan', '--config', 'scan.toml', '--gitleaks-ignore-path', 'ignore',
-            '--ignore-gitleaks-allow', '--redact=100', '--exit-code=42', '--log-level=warn', '--no-banner',
+            '--ignore-gitleaks-allow', '--redact=100', '--exit-code=42', '--log-level=error', '--no-banner',
             '--timeout=600', '--max-decode-depth=2', '--report-format=template', '--report-template=report.tmpl', '--report-path=findings'];
-        // Report only numeric staging IDs and locations. Keep scanner diagnostics out of console and receipts.
-        $this->write('report.tmpl', '{{range .}}{{.File}}:{{.StartLine}}{{"\n"}}{{end}}');
+        // Never write match text, excerpts or file contents to the report.
+        $this->write('report.tmpl', '{{range .}}{{.File}}:{{.StartLine}}:{{.StartColumn}}:{{.EndLine}}:{{.EndColumn}}:{{.RuleID}}{{"\n"}}{{end}}');
         $process = proc_open($command, [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'],
             2 => ['file', $this->work . '/scanner.log', 'w']], $pipes, $this->work, ['HOME' => $this->work, 'TMPDIR' => $this->work, 'PATH' => '/usr/bin:/bin']);
         if (!is_resource($process)) {
             throw new SnapshotError('Cannot start the required secret scanner.');
         }
         $status = proc_close($process);
-        if ($status === 42) {
-            $report = file_get_contents($this->work . '/findings', false, null, 0, 262144) ?: '';
-            preg_match_all('~(?:^|\n)(?:scan/)?([0-9]+|paths)\.txt:([0-9]+)(?=\n|\z)~', $report, $matches, PREG_SET_ORDER);
-            $locations = [];
-            foreach (array_slice($matches, 0, 10) as [, $id, $line]) {
-                $path = $this->entries[(int) ($id === 'paths' ? $line : $id)]['path'] ?? '';
-                $file = basename($path);
-                $location = $id === 'paths' ? "filename at manifest entry {$line}" : "entry {$id} line " . max(1, (int) $line - 1);
-                if (in_array($file, self::COMPOSER, true)) {
-                    $location .= " ({$file})";
-                } elseif ($path !== '') {
-                    $location .= ' (path SHA-256 ' . hash('sha256', $path) . ')';
-                }
-                $locations[] = $location;
-            }
-            $details = $locations === [] ? '' : ' (' . implode(', ', $locations) . ')';
-            throw new SnapshotError("Secret scanner blocked the snapshot{$details}.");
-        }
-        if ($status !== 0 || filesize($this->work . '/scanner.log') !== 0) {
+        if (!in_array($status, [0, 42], true) || filesize($this->work . '/scanner.log') !== 0) {
             throw new SnapshotError('Secret scanning did not complete cleanly. Check that the supplied Gitleaks installation supports the documented options.');
         }
+        $findings = $status === 42 ? $this->scannerFindings() : [];
+        if ($findings !== [] || $this->credentialFindings !== []) {
+            $report = $this->publishFindings([...$this->credentialFindings, ...$findings]);
+            $message = $findings === [] ? 'Possible credential blocked the snapshot.' : 'Secret scanner blocked the snapshot.';
+            throw new SnapshotError("$message Review $report. Replace any credentials in the export build with dummy values, then rerun.");
+        }
+    }
+
+    private function scannerFindings(): array
+    {
+        $report = @fopen($this->work . '/findings', 'rb');
+        if ($report === false) {
+            throw new SnapshotError('Secret scanner blocked the snapshot and did not provide a complete findings report.');
+        }
+        $findings = [];
+        $rows = 0;
+        try {
+            while (($row = fgets($report)) !== false) {
+                if (!preg_match('~\A(?:scan/)?([1-9][0-9]*|paths)\.txt:([1-9][0-9]*):([0-9]+):([1-9][0-9]*):([0-9]+):([a-z0-9-]+)\n\z~D', $row, $match)) {
+                    throw new SnapshotError('Secret scanner blocked the snapshot and returned an invalid findings report.');
+                }
+                $rows++;
+                [, $file, $first, $column, $last, $endColumn, $rule] = $match;
+                if ($file === 'paths') {
+                    if ($last > count($this->entries) || $first > $last) {
+                        throw new SnapshotError('Secret scanner blocked the snapshot and returned an invalid filename finding.');
+                    }
+                    for ($id = (int) $first; $id <= (int) $last; $id++) {
+                        $findings[] = [$id, 1, $rule, true];
+                    }
+                    continue;
+                }
+                $id = (int) $file;
+                $entry = $this->entries[$id] ?? null;
+                if ($entry === null || $first > $last) {
+                    throw new SnapshotError('Secret scanner blocked the snapshot and returned an invalid source finding.');
+                }
+                $line = max(1, (int) $first - 1);
+                $span = ((int) $first - 1) . ":{$column}:" . ((int) $last - 1) . ":{$endColumn}";
+                if (SnapshotMageOsArtifacts::reviewed($entry['path'], $entry['sha256'], $rule, $span)) {
+                    $this->reviewedFindings[] = ['path' => $entry['path'], 'line' => $line, 'rule' => $rule, 'span' => $span];
+                    continue;
+                }
+                $findings[] = [$id, $line, $rule, false];
+            }
+            if (!feof($report) || $rows === 0) {
+                throw new SnapshotError('Secret scanner blocked the snapshot and did not provide a complete findings report.');
+            }
+        } finally {
+            fclose($report);
+        }
+        return $findings;
+    }
+
+    private function publishFindings(array $findings): string
+    {
+        $sensitivePaths = [];
+        foreach ($findings as [$id, , , $filename]) {
+            if ($filename) {
+                $sensitivePaths[$id] = true;
+            }
+        }
+        $locations = [];
+        $filenameLookup = [];
+        foreach ($findings as [$id, $line, $rule, $filename]) {
+            $path = $this->entries[$id]['path'];
+            $row = ['rule' => $rule, 'line' => $line, 'entry' => $id,
+                'pathSha256' => hash('sha256', $path), 'location' => $filename ? 'filename' : 'source'];
+            if (!isset($sensitivePaths[$id])) {
+                $row['path'] = $path;
+            } else {
+                $filenameLookup[$row['pathSha256']] = $path;
+            }
+            $locations[] = $row;
+        }
+        $staged = $this->work . '/diagnostics';
+        if (!mkdir($staged, 0700)) {
+            throw new SnapshotError('Secret scanning blocked the snapshot. Cannot stage the private findings report.');
+        }
+        $report = ['findings' => $locations];
+        $format = JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR;
+        if ($filenameLookup !== []) {
+            $report['privateFilenameLookup'] = 'private-filenames.json';
+            $this->write('diagnostics/private-filenames.json', json_encode($filenameLookup, $format) . "\n");
+        }
+        $this->write('diagnostics/findings.json', json_encode($report, $format) . "\n");
+        $directory = $this->reportPrefix . '-' . bin2hex(random_bytes(6));
+        publishSnapshotDirectory($staged, $directory);
+        return $directory . '/findings.json';
     }
 
     private function archive(array $receipt): void
@@ -412,6 +539,12 @@ REGEX;
         $manifest = [...$receipt,
             'zipSha256' => $digest, 'zipBytes' => filesize($archive), 'expandedBytes' => $this->bytes,
             'files' => array_values($this->entries)];
+        if ($this->omissions !== []) {
+            $manifest['omissions'] = $this->omissions;
+        }
+        if ($this->reviewedFindings !== []) {
+            $manifest['reviewedFindings'] = $this->reviewedFindings;
+        }
         $this->write('result/manifest.json', json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n");
     }
 
@@ -609,7 +742,7 @@ REGEX;
         }
     }
 
-    public function export(string $store, array $urls, ?SnapshotNames $names, bool $preview): string
+    public function export(?string $store, ?string $home, ?array $urls, ?SnapshotNames $names, bool $preview): string
     {
         foreach (self::REQUIRED as $path) {
             $info = $this->inspect($path, true);
@@ -618,9 +751,20 @@ REGEX;
             }
         }
         $configPath = 'app/etc/config.php';
-        $config = $this->inspect($configPath, true);
-        $probes = self::storefront($store, $urls);
-        $this->stage($configPath, SnapshotConfig::export($this->read($configPath, $config), $store), 0644);
+        $configInfo = $this->inspect($configPath, true);
+        $probes = $urls === null ? null : self::storefront($store, $urls);
+        $config = $this->read($configPath, $configInfo);
+        $scopes = null;
+        if ($urls === null) {
+            require __DIR__ . '/store-snapshot-catalog.php';
+            $environment = 'app/etc/env.php';
+            [$store, $urls, $scopes] = SnapshotCatalog::discover(
+                $this->read($environment, $this->inspect($environment, true)), $config, $store, $home,
+            );
+        }
+        $exportConfig = SnapshotConfig::export($config, $store, $scopes);
+        $probes ??= self::storefront($store, $urls);
+        $this->stage($configPath, $exportConfig, 0644);
         foreach (array_unique([...self::REQUIRED, ...self::OPTIONAL, ...self::TREES]) as $path) {
             if (str_starts_with($path, 'vendor/')) {
                 continue; // Required above and included by the vendor tree.
@@ -647,7 +791,10 @@ REGEX;
         if (!mkdir($maskedWork, 0700)) {
             throw new SnapshotError('Cannot create private masking staging.');
         }
-        $masked = new self($this->root, $maskedWork, $this->scanner, $this->recoveryKey);
+        $masked = new self($this->root, $maskedWork, $this->scanner, $this->reportPrefix, $this->recoveryKey);
+        $masked->omissions = array_map(static fn (array $entry) => [
+            'pathSha256' => hash('sha256', $entry['path']), 'reason' => $entry['reason'],
+        ], $this->omissions);
         $paths = new SnapshotPortablePaths();
         $composer = $this->stagedBytes('composer.json');
         foreach ($this->entries as $id => $entry) {
@@ -670,8 +817,13 @@ REGEX;
                 $bytes = json_encode($maskedReceipt, JSON_THROW_ON_ERROR) . "\n";
             }
             $paths->add($path);
-            if (array_filter(explode('/', $path), self::prohibited(...))) {
-                throw new SnapshotError('A masking alias produced a path excluded by the snapshot policy.');
+            $prefix = '';
+            foreach (explode('/', $path) as $part) {
+                $prefix .= $part;
+                if (self::excludedPathPart($prefix)) {
+                    throw new SnapshotError('A masking alias produced a path excluded by the snapshot policy.');
+                }
+                $prefix .= '/';
             }
             $masked->stage($path, $bytes, $entry['mode']);
             if (!unlink($original)) {
@@ -758,32 +910,8 @@ function snapshotUsagePrefix(string $entry): string
     return 'Usage: php ' . escapeshellarg($entry) . ' ';
 }
 
-function snapshotPrompt(string $label, string $default = ''): string
+function snapshotAutomaticOutput(string $root): string
 {
-    while (true) {
-        fwrite(STDOUT, $label . ': ');
-        $line = fgets(STDIN);
-        if ($line === false) {
-            throw new SnapshotError('Input ended before export.');
-        }
-        $value = trim($line);
-        if ($value !== '' || $default !== '') {
-            return $value === '' ? $default : $value;
-        }
-        fwrite(STDERR, "Enter a URL to continue.\n");
-    }
-}
-
-function snapshotInteractiveArguments(string $entry): array
-{
-    while (true) {
-        $root = realpath(snapshotPrompt('Magento build directory [current directory]', '.'));
-        if ($root && $root !== '/' && is_file($root . '/bin/magento') && is_file($root . '/vendor/autoload.php')) {
-            break;
-        }
-        fwrite(STDERR, "Choose an installed Magento directory with bin/magento and vendor/autoload.php.\n");
-    }
-
     $parent = null;
     foreach ([getenv('HOME'), sys_get_temp_dir()] as $folder) {
         $candidate = $folder ? realpath($folder) : false;
@@ -796,11 +924,7 @@ function snapshotInteractiveArguments(string $entry): array
         throw new SnapshotError('Choose an explicit output directory outside the Magento build.');
     }
 
-    $output = rtrim($parent, '/') . '/securedelegate-' . bin2hex(random_bytes(6));
-    return [$root, [
-        $entry, snapshotPrompt('Store view code [default]', 'default'), $output,
-        snapshotPrompt('Homepage URL'), snapshotPrompt('Product detail page URL'), snapshotPrompt('Category listing page URL'),
-    ]];
+    return rtrim($parent, '/') . '/securedelegate-' . bin2hex(random_bytes(6));
 }
 
 function snapshotBundledScanner(string $stage): string
@@ -831,23 +955,33 @@ function snapshotMain(array $arguments): void
     }
 
     $packaged = str_starts_with(__DIR__, 'phar://');
-    $guided = $packaged && count($arguments) === 1 && stream_isatty(STDIN);
+    $automatic = $packaged && count($arguments) === 1;
     $root = realpath(getcwd() ?: '');
-    if ($guided) {
-        [$root, $arguments] = snapshotInteractiveArguments($arguments[0]);
+    if (!$root || $root === '/') {
+        throw new SnapshotError('Run SecureDelegate from the root of the installed Magento build.');
     }
-    $options = array_slice($arguments, 6);
+    $urls = null;
+    $home = null;
+    $options = array_slice($arguments, 3);
+    if (isset($options[0]) && !str_starts_with($options[0], '/') && !str_starts_with($options[0], '--')) {
+        $home = array_shift($options);
+        if (isset($options[1]) && !str_starts_with($options[0], '/') && !str_starts_with($options[0], '--')
+            && !str_starts_with($options[1], '--')) {
+            $urls = ['homepage' => $home, 'pdp' => array_shift($options), 'plp' => array_shift($options)];
+        }
+    }
     $scannerPath = isset($options[0]) && !str_starts_with($options[0], '--') ? array_shift($options) : null;
     $preview = ($options[0] ?? '') === '--preview-names';
     $mask = ($options[0] ?? '') === '--mask-names';
-    if (count($arguments) < 6 || (!$packaged && $scannerPath === null)
+    if ((!$automatic && count($arguments) < 3) || (!$packaged && $scannerPath === null)
         || count($options) !== ($preview ? 2 : ($mask ? 3 : 0))) {
         $scannerUsage = $packaged ? '[/absolute/path/to/gitleaks]' : '/absolute/path/to/gitleaks';
-        throw new SnapshotError(snapshotUsagePrefix($arguments[0]) . 'STORE_CODE /new/output-dir HOMEPAGE_URL PDP_URL PLP_URL '
+        throw new SnapshotError(snapshotUsagePrefix($arguments[0]) . 'STORE_CODE /new/output-dir [HOMEPAGE_URL] '
             . $scannerUsage . ' [--preview-names /rules.json | --mask-names /rules.json /mapping]'
-            . ($packaged ? "\nRun without arguments in a terminal for guided setup." : ''));
+            . ($packaged ? "\nRun without arguments from the installed Magento root for automatic export." : ''));
     }
-    [, $store, $destination, $home, $pdp, $plp] = $arguments;
+    $store = $automatic ? null : $arguments[1];
+    $destination = $automatic ? snapshotAutomaticOutput($root) : $arguments[2];
     if (PHP_VERSION_ID < 80300 || PHP_VERSION_ID >= 80700 || !class_exists(ZipArchive::class)
         || !class_exists(finfo::class) || !function_exists('curl_init') || !defined('CURLOPT_PROTOCOLS_STR')
         || !function_exists('token_get_all') || !function_exists('proc_open')) {
@@ -855,7 +989,7 @@ function snapshotMain(array $arguments): void
     }
     $output = snapshotNewPath($destination);
     $parent = dirname($output);
-    if (!$root || $root === '/' || !SnapshotConfig::storeCode($store) || StoreSnapshot::inside($parent, $root)) {
+    if (($store !== null && !SnapshotConfig::storeCode($store)) || StoreSnapshot::inside($parent, $root)) {
         throw new SnapshotError('Use a valid store code and a new absolute output directory outside the Magento root.');
     }
     $scanner = null;
@@ -886,8 +1020,8 @@ function snapshotMain(array $arguments): void
         if ($names !== null && StoreSnapshot::inside(realpath($options[1]) ?: $root, $root)) {
             throw new SnapshotError('Keep the masking rules outside the Magento build.');
         }
-        $result = (new StoreSnapshot($root, $stage, $scanner, $key))->export(
-            $store, ['homepage' => $home, 'pdp' => $pdp, 'plp' => $plp], $names, $preview,
+        $result = (new StoreSnapshot($root, $stage, $scanner, $output . '.findings', $key))->export(
+            $store, $home, $urls, $names, $preview,
         );
         if ($preview) {
             return;
@@ -911,9 +1045,7 @@ function snapshotMain(array $arguments): void
         }
         removeSnapshotStage($stage);
     }
-    fwrite(STDOUT, $guided
-        ? "Review $output/snapshot.zip before sharing.\n"
-        : "Snapshot ready for local review. See manifest.json and snapshot.zip.sha256 in the output directory.\n");
+    fwrite(STDOUT, "Review $output/snapshot.zip before sharing. See manifest.json and snapshot.zip.sha256.\n");
 }
 
 ini_set('display_errors', '0');
