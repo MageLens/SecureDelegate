@@ -259,6 +259,43 @@ INSERT INTO {prefix}catalog_category_entity_int VALUES (5, 3, 8, 1), (6, 3, 8, 0
         self.assertEqual(self.server.requests, list(scoped_pages))
 
     @unittest.skipUnless(MYSQL_HOST, 'Requires the isolated storefront MySQL fixture')
+    def test_coded_urls_require_identity_across_website_or_store_group_scopes(self):
+        prefix, schema, mysql, pages = self.catalog_fixture()
+        schema.write_text(f"""
+UPDATE {prefix}store SET is_active = 1 WHERE code = 'other';
+INSERT INTO {prefix}core_config_data VALUES ('default', 0, 'web/url/use_store', '1');
+""")
+        subprocess.run(mysql, capture_output=True, check=True)
+        scoped_pages = ('/store/index.php/default/',
+                        *(path.replace('/index.php/', '/index.php/default/') for path in pages[1:]))
+        self.server.pages = {path: (200, 'text/html', b'<html>Scoped host default storefront</html>')
+                             for path in scoped_pages}
+        override = f'http://localhost:{self.server.server_port}{scoped_pages[0]}'
+        self.blocked(self.discover_export(home=override), 'Storefront homepage requires store identity evidence')
+        self.assertEqual(self.server.requests, [scoped_pages[0]])
+
+        # A separate store group within one website can also limit the allowed store views.
+        schema.write_text(f"UPDATE {prefix}store SET website_id = 2 WHERE code = 'other'; "
+                          f"UPDATE {prefix}store_group SET website_id = 2 WHERE group_id = 1;")
+        subprocess.run(mysql, capture_output=True, check=True)
+        self.server.requests.clear()
+        for path, page_type in zip(scoped_pages[:2], ('homepage', 'pdp')):
+            self.server.evidence[path] = [('X-MageLens-Store-Code', 'default'), ('X-MageLens-Page-Type', page_type)]
+        self.blocked(self.discover_export(), 'Storefront plp requires store identity evidence')
+        self.assertEqual(self.server.requests, list(scoped_pages))
+
+        self.server.evidence[scoped_pages[2]] = [('X-MageLens-Store-Code', 'other')]
+        self.blocked(self.discover_export(home=override), 'different store or page type')
+        self.server.evidence[scoped_pages[2]] = [('X-MageLens-Store-Code', 'default'), ('X-MageLens-Page-Type', 'plp')]
+        result = self.discover_export(home=override)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with zipfile.ZipFile(self.output / 'snapshot.zip') as archive:
+            receipt = json.loads(archive.read('magelens-snapshot.json'))
+            self.assertEqual(receipt['storefrontChecks'], {
+                page: {'storeCode': 'default', 'pageType': page} for page in ('homepage', 'pdp', 'plp')
+            })
+
+    @unittest.skipUnless(MYSQL_HOST, 'Requires the isolated storefront MySQL fixture')
     def test_secure_base_url_resolves_magento_placeholders(self):
         prefix, schema, mysql, pages = self.catalog_fixture()
         schema.write_text(f"""

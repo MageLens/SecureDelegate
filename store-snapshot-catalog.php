@@ -32,11 +32,13 @@ final class SnapshotCatalog
             $catalog = new self($connection, $prefix);
             $selected = $catalog->store($store);
             [$urls, $usesStoreCode] = $catalog->urls($selected, $env, $config, $home);
-            // A web server can select a different default view for an unscoped URL.
-            $requiresStoreIdentity = !$usesStoreCode && (bool) $catalog->select(
-                'SELECT 1 FROM {prefix}store WHERE store_id > 0 AND is_active = 1 AND store_id <> ? LIMIT 1',
-                [$selected['store_id']],
-            )->fetchColumn();
+            // Magento can disregard a URL's store code when the host restricts the website or store group.
+            $requiresStoreIdentity = (bool) $catalog->select(<<<'SQL'
+                SELECT 1 FROM `{prefix}store`
+                WHERE store_id > 0 AND is_active = 1 AND store_id <> ?
+                    AND (? = 0 OR website_id <> ? OR group_id <> ?)
+                LIMIT 1
+                SQL, [$selected['store_id'], (int) $usesStoreCode, $selected['website_id'], $selected['group_id']])->fetchColumn();
             $scopes = isset($config['scopes']['stores'][$selected['code']]) ? null : $catalog->scopes();
             return [$selected['code'], $urls, $scopes, $requiresStoreIdentity];
         } catch (PDOException) {
@@ -85,7 +87,7 @@ final class SnapshotCatalog
     private function store(?string $code): array
     {
         $store = $this->select(<<<'SQL'
-            SELECT s.code, s.store_id, s.website_id, w.code AS website_code, g.root_category_id
+            SELECT s.code, s.store_id, s.website_id, s.group_id, w.code AS website_code, g.root_category_id
             FROM `{prefix}store` AS s
             JOIN `{prefix}store_website` AS w ON w.website_id = s.website_id
             JOIN `{prefix}store_group` AS g ON g.group_id = s.group_id

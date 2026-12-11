@@ -132,7 +132,7 @@ final class StoreSnapshot
                 throw new SnapshotError("Storefront {$page} response identified a different store or page type, or supplied ambiguous evidence.");
             }
             if ($requiresStoreIdentity && $servedStore === null) {
-                throw new SnapshotError("Storefront {$page} requires store identity evidence. Enable store codes in storefront URLs or return X-MageLens-Store-Code from the resolved storefront request.");
+                throw new SnapshotError("Storefront {$page} requires store identity evidence. Verify the virtual host serves the selected view and returns X-MageLens-Store-Code from the resolved request.");
             }
             $receipt['storefrontReachability'][$page] = $status;
             if ($servedStore === $store && $servedPage === $page) {
