@@ -753,42 +753,123 @@ function publishSnapshotDirectory(string $staged, string $output): void
     }
 }
 
+function snapshotUsagePrefix(string $entry): string
+{
+    return 'Usage: php ' . escapeshellarg($entry) . ' ';
+}
+
+function snapshotPrompt(string $label, string $default = ''): string
+{
+    while (true) {
+        fwrite(STDOUT, $label . ': ');
+        $line = fgets(STDIN);
+        if ($line === false) {
+            throw new SnapshotError('Input ended before export.');
+        }
+        $value = trim($line);
+        if ($value !== '' || $default !== '') {
+            return $value === '' ? $default : $value;
+        }
+        fwrite(STDERR, "Enter a URL to continue.\n");
+    }
+}
+
+function snapshotInteractiveArguments(string $entry): array
+{
+    while (true) {
+        $root = realpath(snapshotPrompt('Magento build directory [current directory]', '.'));
+        if ($root && $root !== '/' && is_file($root . '/bin/magento') && is_file($root . '/vendor/autoload.php')) {
+            break;
+        }
+        fwrite(STDERR, "Choose an installed Magento directory with bin/magento and vendor/autoload.php.\n");
+    }
+
+    $parent = null;
+    foreach ([getenv('HOME'), sys_get_temp_dir()] as $folder) {
+        $candidate = $folder ? realpath($folder) : false;
+        if ($candidate && is_dir($candidate) && is_writable($candidate) && !StoreSnapshot::inside($candidate, $root)) {
+            $parent = $candidate;
+            break;
+        }
+    }
+    if ($parent === null) {
+        throw new SnapshotError('Choose an explicit output directory outside the Magento build.');
+    }
+
+    $output = rtrim($parent, '/') . '/securedelegate-' . bin2hex(random_bytes(6));
+    return [$root, [
+        $entry, snapshotPrompt('Store view code [default]', 'default'), $output,
+        snapshotPrompt('Homepage URL'), snapshotPrompt('Product detail page URL'), snapshotPrompt('Category listing page URL'),
+    ]];
+}
+
+function snapshotBundledScanner(string $stage): string
+{
+    $architecture = match (php_uname('m')) {
+        'x86_64' => 'x64',
+        'aarch64' => 'arm64',
+        default => null,
+    };
+    if (PHP_OS_FAMILY !== 'Linux' || $architecture === null) {
+        throw new SnapshotError('Bundled Gitleaks supports Linux x86-64 and ARM64. Supply an absolute Gitleaks path on this platform.');
+    }
+    $scanner = $stage . '/gitleaks';
+    if (!copy(__DIR__ . '/gitleaks/gitleaks-linux-' . $architecture, $scanner) || !chmod($scanner, 0700)) {
+        throw new SnapshotError('Cannot unpack bundled Gitleaks into private staging.');
+    }
+    return $scanner;
+}
+
 function snapshotMain(array $arguments): void
 {
     $command = $arguments[1] ?? '';
-    $option = $arguments[7] ?? '';
-    $preview = $option === '--preview-names';
-    $mask = $option === '--mask-names';
-    if ($preview || $mask || in_array($command, ['restore-snapshot', 'restore-kit'], true)) {
+    if (in_array($command, ['restore-snapshot', 'restore-kit'], true)) {
         require __DIR__ . '/store-snapshot-names.php';
-        if (in_array($command, ['restore-snapshot', 'restore-kit'], true)) {
-            require __DIR__ . '/store-snapshot-restore.php';
-            SnapshotRestore::run($arguments);
-            return;
-        }
+        require __DIR__ . '/store-snapshot-restore.php';
+        SnapshotRestore::run($arguments);
+        return;
     }
-    if (count($arguments) !== ($preview ? 9 : ($mask ? 10 : 7))) {
-        throw new SnapshotError('Usage: php store-snapshot.php STORE_CODE /new/output-dir HOMEPAGE_URL PDP_URL PLP_URL '
-            . '/absolute/path/to/gitleaks [--preview-names /rules.json | --mask-names /rules.json /mapping]');
+
+    $packaged = str_starts_with(__DIR__, 'phar://');
+    $guided = $packaged && count($arguments) === 1 && stream_isatty(STDIN);
+    $root = realpath(getcwd() ?: '');
+    if ($guided) {
+        [$root, $arguments] = snapshotInteractiveArguments($arguments[0]);
     }
-    [, $store, $destination, $home, $pdp, $plp, $scannerPath] = $arguments;
+    $options = array_slice($arguments, 6);
+    $scannerPath = isset($options[0]) && !str_starts_with($options[0], '--') ? array_shift($options) : null;
+    $preview = ($options[0] ?? '') === '--preview-names';
+    $mask = ($options[0] ?? '') === '--mask-names';
+    if (count($arguments) < 6 || (!$packaged && $scannerPath === null)
+        || count($options) !== ($preview ? 2 : ($mask ? 3 : 0))) {
+        $scannerUsage = $packaged ? '[/absolute/path/to/gitleaks]' : '/absolute/path/to/gitleaks';
+        throw new SnapshotError(snapshotUsagePrefix($arguments[0]) . 'STORE_CODE /new/output-dir HOMEPAGE_URL PDP_URL PLP_URL '
+            . $scannerUsage . ' [--preview-names /rules.json | --mask-names /rules.json /mapping]'
+            . ($packaged ? "\nRun without arguments in a terminal for guided setup." : ''));
+    }
+    [, $store, $destination, $home, $pdp, $plp] = $arguments;
     if (PHP_VERSION_ID < 80300 || PHP_VERSION_ID >= 80700 || !class_exists(ZipArchive::class)
         || !class_exists(finfo::class) || !function_exists('curl_init') || !defined('CURLOPT_PROTOCOLS_STR')
         || !function_exists('token_get_all') || !function_exists('proc_open')) {
         throw new SnapshotError('Use PHP CLI 8.3–8.6 with curl, fileinfo, tokenizer, zip and proc_open enabled.');
     }
-    $root = realpath(getcwd() ?: '');
     $output = snapshotNewPath($destination);
     $parent = dirname($output);
-    $scanner = realpath($scannerPath);
     if (!$root || $root === '/' || !SnapshotConfig::storeCode($store) || StoreSnapshot::inside($parent, $root)) {
         throw new SnapshotError('Use a valid store code and a new absolute output directory outside the Magento root.');
     }
-    if (!$scanner || !str_starts_with($scannerPath, '/') || !is_file($scanner) || !is_executable($scanner)
-        || StoreSnapshot::inside($scanner, $root)) {
-        throw new SnapshotError('Supply the absolute path to a trusted Gitleaks executable outside the Magento build.');
+    $scanner = null;
+    if ($scannerPath !== null) {
+        $scanner = realpath($scannerPath);
+        if (!$scanner || !str_starts_with($scannerPath, '/') || !is_file($scanner) || !is_executable($scanner)
+            || StoreSnapshot::inside($scanner, $root)) {
+            throw new SnapshotError('Supply the absolute path to a trusted Gitleaks executable outside the Magento build.');
+        }
     }
-    $mapping = $mask ? snapshotNewPath($arguments[9]) : null;
+    if ($preview || $mask) {
+        require __DIR__ . '/store-snapshot-names.php';
+    }
+    $mapping = $mask ? snapshotNewPath($options[2]) : null;
     if ($mapping !== null && ($mapping === $output || StoreSnapshot::inside($mapping, $root))) {
         throw new SnapshotError('Keep the recovery file outside both the Magento build and the snapshot output.');
     }
@@ -799,9 +880,10 @@ function snapshotMain(array $arguments): void
     }
     $sealed = false;
     try {
+        $scanner ??= snapshotBundledScanner($stage);
         $key = $preview || $mask ? SnapshotNames::key() : null;
-        $names = $key !== null ? SnapshotNames::fromFile($arguments[8], $key) : null;
-        if ($names !== null && StoreSnapshot::inside(realpath($arguments[8]) ?: $root, $root)) {
+        $names = $key !== null ? SnapshotNames::fromFile($options[1], $key) : null;
+        if ($names !== null && StoreSnapshot::inside(realpath($options[1]) ?: $root, $root)) {
             throw new SnapshotError('Keep the masking rules outside the Magento build.');
         }
         $result = (new StoreSnapshot($root, $stage, $scanner, $key))->export(
@@ -829,7 +911,9 @@ function snapshotMain(array $arguments): void
         }
         removeSnapshotStage($stage);
     }
-    fwrite(STDOUT, "Snapshot ready for local review. See manifest.json and snapshot.zip.sha256 in the output directory.\n");
+    fwrite(STDOUT, $guided
+        ? "Review $output/snapshot.zip before sharing.\n"
+        : "Snapshot ready for local review. See manifest.json and snapshot.zip.sha256 in the output directory.\n");
 }
 
 ini_set('display_errors', '0');

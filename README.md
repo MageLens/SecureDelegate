@@ -4,25 +4,44 @@ Copyright (c)  MageLens
 
 # SecureDelegate Magento snapshot exporter
 
-SecureDelegate prepares a Magento snapshot ZIP for local review. Use an installed development or CI build of the store view you want to test. Keep its source stable during export and serve it with synthetic data. Install private Composer dependencies and apply required patches in your environment before exporting. A production dependency install with `composer install --no-dev` avoids exporting development-only tools from `vendor/`.
+SecureDelegate is a local tool for preparing an installed Magento build for MageLens test generation. Run the PHP PHAR to create `snapshot.zip` with the code and runtime files needed for the selected store view. You can mask selected company, brand or project names in the exported code. The ZIP excludes Git metadata and history, Composer `auth.json`, private keys and database dumps. Masking rules, keys and recovery files stay with you. Review `snapshot.zip` locally before sharing it.
 
-## Download and run
-
-Download and extract the [v1.0.0 source archive](https://github.com/MageLens/SecureDelegate/archive/refs/tags/v1.0.0.tar.gz) outside the Magento directory. Keep `store-snapshot.php` and `store-snapshot-config.php` together from the same version. The exporter runs directly with PHP and has no separate dependency install.
-
-Use PHP CLI 8.3–8.6 on Linux with `curl`, `fileinfo`, `tokenizer`, `zip` and `proc_open`, and a trusted local Gitleaks executable. The regression suite uses [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1).
-
-Run the following command from the Magento application root. Choose a new output directory outside the build.
+Download the PHAR and run this in the directory where you saved it. [Download SecureDelegate v1.0.0](https://github.com/MageLens/SecureDelegate/releases/download/v1.0.0/securedelegate-1.0.0.phar)
 
 ```sh
-php /path/to/SecureDelegate-1.0.0/store-snapshot.php default /path/to/new-snapshot \
-  https://shop.example.test/ \
-  https://shop.example.test/fixture-product.html \
-  https://shop.example.test/fixture-category.html \
-  /absolute/path/to/gitleaks
+php securedelegate-1.0.0.phar
 ```
 
+Choose your installed Magento build and store view, then paste the homepage, product detail page and category listing page URLs when prompted. Press Enter to use the current directory and `default` store view. Gitleaks is bundled. SecureDelegate prints the path to `snapshot.zip` for local review.
+
+<details>
+<summary>Download and run from the terminal</summary>
+
+```sh
+phar=$(mktemp /tmp/securedelegate.XXXXXX.phar) && curl -fsSL https://github.com/MageLens/SecureDelegate/releases/download/v1.0.0/securedelegate-1.0.0.phar -o "$phar" && php "$phar"
+```
+
+</details>
+
+## Prerequisites
+
+Use Linux and PHP CLI 8.3–8.6 with `curl`, `fileinfo`, `phar`, `tokenizer`, `zip`, `zlib` and `proc_open` enabled. Masking and restore also require PHP sodium. The PHAR bundles Gitleaks for Linux x86-64 and ARM64. It extracts the scanner into private staging and deletes it after the run. The guided export creates a private directory under your home directory or the system temporary directory if home is unavailable or inside Magento. [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
+
+The public download requires no GitHub account, Composer credentials or SecureDelegate source checkout. Keep the PHAR for masking and restore. If you downloaded it in your browser, set `$phar` to its absolute path for the examples below.
+
+Use an installed development or CI build of the store view you want to test. Keep its source stable during export and serve it with synthetic data. Install private Composer dependencies and apply required patches in your environment before exporting. A production dependency install with `composer install --no-dev` avoids exporting development-only tools from `vendor/`.
+
 Use the homepage, an accessible product detail page and a category listing page on the selected store view. Each must directly return HTTP 200 and a nonempty HTML response. The exporter probes three distinct URLs on the same origin with anonymous GET requests, verifies HTTPS certificates and discards response bodies. Use the final URLs without redirects, credentials, query strings or fragments. The selected store view must be active in the deployment configuration. If `app/etc/config.php` lacks the installed scope data, run `bin/magento app:config:dump scopes` in the development or CI build and review the resulting config before export.
+
+For CI or a custom output location, pass the inputs explicitly from the Magento root. Choose a new output directory outside the build.
+
+```sh
+php "$phar" default /path/to/new-snapshot \
+  https://shop.example.test/ https://shop.example.test/fixture-product.html \
+  https://shop.example.test/fixture-category.html
+```
+
+If the output filesystem disallows execution or your Linux architecture needs a different scanner, add the absolute path to a trusted Gitleaks executable outside Magento after the page URLs. The standalone PHP source also takes the scanner path in this position.
 
 The version 2 receipt records HTTP statuses in `storefrontReachability`. For a page to appear in `storefrontChecks`, the application response must supply both `X-MageLens-Store-Code` and `X-MageLens-Page-Type` from the resolved storefront request. Use `homepage`, `pdp` and `plp` for the expected page types. Emit these headers only on the pages they describe, including on correctly scoped cache hits. Missing evidence leaves the page recorded as HTTP reachability. Conflicting or duplicate evidence blocks export. The receipt omits URLs and response content. Booting the archive with disposable services requires a separate rehearsal.
 
@@ -34,7 +53,7 @@ Review `manifest.json` for the file list and per-file hashes before sending `sna
 
 ## Mask selected names locally
 
-Use a SecureDelegate checkout with name masking and PHP sodium. Keep the rules, key and recovery file in a private local directory outside Magento and the export directory. The rules file contains the original names. Each list starts with one name and can include additional spellings that differ only by letter case.
+Keep the rules, key and recovery file in a private local directory outside Magento and the export directory. The rules file contains the original names. Each list starts with one name and can include additional spellings that differ only by letter case.
 
 ```json
 [["Acmeline", "AcmeLine"], ["DistinctBrand"]]
@@ -50,9 +69,9 @@ php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;' > /private/snapshot.key
 From the Magento root, run the usual export command with `--preview-names` and redirect the private key from disk. The preview scans both inventories, validates the masked configuration and Composer data, and prints each rule's alias and replacement counts.
 
 ```sh
-php /path/to/SecureDelegate/store-snapshot.php default /path/to/new-snapshot \
+php "$phar" default /path/to/new-snapshot \
   https://shop.example.test/ https://shop.example.test/fixture-product.html \
-  https://shop.example.test/fixture-category.html /absolute/path/to/gitleaks \
+  https://shop.example.test/fixture-category.html \
   --preview-names /private/names.json < /private/snapshot.key
 ```
 
@@ -65,10 +84,10 @@ Matching applies to literal occurrences in filenames and in supported UTF-8 sour
 Use the reviewed masked ZIP, recovery file and original key to restore the exported source, or add the reviewed generated kit ZIP to restore a Cypress or Playwright suite. Each command writes to a new directory for inspection and leaves the input archives intact.
 
 ```sh
-php /path/to/SecureDelegate/store-snapshot.php restore-snapshot /private/snapshot.recovery \
+php "$phar" restore-snapshot /private/snapshot.recovery \
   /path/to/new-snapshot/snapshot.zip /path/to/restored-source < /private/snapshot.key
 
-php /path/to/SecureDelegate/store-snapshot.php restore-kit /private/snapshot.recovery \
+php "$phar" restore-kit /private/snapshot.recovery \
   /path/to/new-snapshot/snapshot.zip /path/to/generated-kit.zip /path/to/restored-tests < /private/snapshot.key
 ```
 
@@ -87,3 +106,16 @@ python3 store-snapshot.test.py -v
 ```
 
 Run the same suite with PHP 8.3, 8.4, 8.5 and 8.6 when qualifying a change to the exporter. Rehearsing an exported build requires the reviewed archive, a disposable database with synthetic fixtures and a storefront smoke check.
+
+To build and test the PHAR locally, use `bash`, `curl`, `tar` and `sha256sum` to download and verify the bundled Gitleaks binaries, then build with PHP. Use the extracted executable for the external-scanner tests (`x64` below, or `arm64` on ARM64).
+
+```sh
+work=$(mktemp -d) && bash download-gitleaks.sh "$work/gitleaks"
+php -d phar.readonly=0 build-phar.php "$work/securedelegate.phar" "$work/gitleaks"
+MAGELENS_SNAPSHOT_GITLEAKS="$work/gitleaks/gitleaks-linux-x64" \
+  MAGELENS_SNAPSHOT_PHAR="$work/securedelegate.phar" python3 store-snapshot.test.py -v
+```
+
+## Publishing
+
+Publish a GitHub Release from a tag such as `v1.0.0` or `v1.1.0-rc.1`. The release workflow builds from that tag's commit, tests the PHAR, publishes it as an OCI artifact at `ghcr.io/magelens/securedelegate:<tag>` in GitHub Packages, and attaches the same PHAR to the release. For the first PHAR release, use `v1.0.0` to match the quick start.
