@@ -203,23 +203,15 @@ INSERT INTO {prefix}url_rewrite VALUES ('product', 12, 7, 'product.html'),
         self.assertEqual(self.server.requests, list(pages))
         output = next(self.root.parent.glob('securedelegate-*')) if PHAR else self.output
         self.assertEqual(output.stat().st_mode & 0o777, 0o700)
-        self.assertIn(str(output / 'snapshot.tar'), result.stdout)
-        with tarfile.open(output / 'snapshot.tar', 'r:') as archive:
+        self.assertIn(str(output / 'snapshot.tar.gz'), result.stdout)
+        self.assertEqual(sorted(path.name for path in output.iterdir()),
+                         ['manifest.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
+        with tarfile.open(output / 'snapshot.tar.gz', 'r:gz') as archive:
             receipt = json.loads(read_tar_file(archive, 'magelens-snapshot.json'))
             self.assertEqual(receipt['storeCode'], 'default')
             self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
             self.assertNotIn('app/etc/env.php', archive.getnames())
         self.assertNotIn(CANARY, result.stdout + result.stderr)
-        if PHAR:
-            self.server.requests.clear()
-            compressed = subprocess.run([*EXPORTER, '--gzip'], cwd=self.root, stdin=subprocess.DEVNULL,
-                                        text=True, capture_output=True,
-                                        env={**os.environ, 'HOME': str(self.root.parent)}, timeout=60)
-            self.assertEqual(compressed.returncode, 0, compressed.stderr)
-            self.assertEqual(self.server.requests, list(pages))
-            gzip_output = next(self.root.parent.glob('securedelegate-*/snapshot.tar.gz'))
-            self.assertIn(str(gzip_output), compressed.stdout)
-            self.assertEqual(gzip.decompress(gzip_output.read_bytes()), (output / 'snapshot.tar').read_bytes())
 
         schema.write_text(f"INSERT INTO {prefix}url_rewrite VALUES "
                           "('product', 13, 7, 'another-friendly-url.html'), "
@@ -233,7 +225,7 @@ INSERT INTO {prefix}url_rewrite VALUES ('product', 12, 7, 'product.html'),
                                 text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.requests, list(pages))
-        with tarfile.open(fallback_output / 'snapshot.tar', 'r:') as archive:
+        with tarfile.open(fallback_output / 'snapshot.tar.gz', 'r:gz') as archive:
             self.assertIn(b"'store_id' => 7", read_tar_file(archive, 'app/etc/config.php'))
 
     @unittest.skipUnless(MYSQL_HOST, 'Requires the isolated storefront MySQL fixture')
@@ -261,7 +253,7 @@ INSERT INTO {prefix}catalog_category_entity_int VALUES (5, 3, 8, 1), (6, 3, 8, 0
         self.server.evidence[pages[2]] = [('X-MageLens-Store-Code', 'preview')]
         result = self.discover_export(store='preview')
         self.assertEqual(result.returncode, 0, result.stderr)
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as archive:
             self.assertEqual(json.loads(read_tar_file(archive, 'magelens-snapshot.json'))['storeCode'], 'preview')
 
         self.output = self.output.with_name('scoped-export')
@@ -307,7 +299,7 @@ INSERT INTO {prefix}core_config_data VALUES ('default', 0, 'web/url/use_store', 
         self.server.evidence[scoped_pages[2]] = [('X-MageLens-Store-Code', 'default'), ('X-MageLens-Page-Type', 'plp')]
         result = self.discover_export(home=override)
         self.assertEqual(result.returncode, 0, result.stderr)
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as archive:
             receipt = json.loads(read_tar_file(archive, 'magelens-snapshot.json'))
             self.assertEqual(receipt['storefrontChecks'], {
                 page: {'storeCode': 'default', 'pageType': page} for page in ('homepage', 'pdp', 'plp')
@@ -981,20 +973,18 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.requests, ['/', '/product.html', '/category.html'])
         manifest = json.loads((self.output / 'manifest.json').read_text())
-        archive = self.output / 'snapshot.tar'
+        archive = self.output / 'snapshot.tar.gz'
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        self.assertEqual(manifest['tarSha256'], digest)
-        self.assertEqual(manifest['tarBytes'], archive.stat().st_size)
-        self.assertEqual(manifest['format'], 'tar')
+        self.assertEqual(manifest['format'], 'tar.gz')
         self.assertEqual(manifest['archiveSha256'], digest)
         self.assertEqual(manifest['archiveBytes'], archive.stat().st_size)
         self.assertEqual(manifest['storeCode'], 'default')
         self.assertEqual(manifest['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
         self.assertNotIn('storefrontChecks', manifest)
-        self.assertEqual((self.output / 'snapshot.tar.sha256').read_text(), f'{digest}  snapshot.tar\n')
+        self.assertEqual((self.output / 'snapshot.tar.gz.sha256').read_text(), f'{digest}  snapshot.tar.gz\n')
         self.assertNotIn(CANARY, json.dumps(manifest))
         self.assertNotIn('127.0.0.1', json.dumps(manifest))
-        with tarfile.open(archive, 'r:') as snapshot:
+        with tarfile.open(archive, 'r:gz') as snapshot:
             self.assertEqual(snapshot.getnames(), [file['path'] for file in manifest['files']])
             self.assertEqual(json.loads(read_tar_file(snapshot, 'magelens-snapshot.json')),
                              {name: manifest[name] for name in ('version', 'storeCode', 'phpVersion', 'storefrontReachability')})
@@ -1113,7 +1103,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
             styles[path] = hashlib.sha256(contents.encode()).hexdigest()
         self.put('lib/web/name-badge.js', '// Acmeline\n')
         php_options = ('-d', 'memory_limit=64M')
-        result = self.run_export(extra=('--gzip',), php_options=php_options)
+        result = self.run_export(php_options=php_options)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         manifest = json.loads((self.output / 'manifest.json').read_text())
         self.assertEqual({entry['path']: (entry['bytes'], entry['sha256']) for entry in manifest['files']
@@ -1121,7 +1111,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
                          {path: (max_file_bytes, digest) for path, digest in styles.items()})
 
         self.output = self.output.with_name('masked-export')
-        result = self.run_export(extra=('--gzip', '--mask-names', str(names), str(mapping)), key='a1' * 32,
+        result = self.run_export(extra=('--mask-names', str(names), str(mapping)), key='a1' * 32,
                                  php_options=php_options)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         archive = self.output / 'snapshot.tar.gz'
@@ -1145,7 +1135,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
 
     def test_gzip_restore_rejects_bad_streams_and_tar_with_matching_digest(self):
-        result = self.run_export(extra=('--gzip',))
+        result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = (self.output / 'snapshot.tar.gz').read_bytes()
         tar = gzip.decompress(payload)
@@ -1212,7 +1202,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         manifest = json.loads((self.output / 'manifest.json').read_text())
         self.assertEqual(manifest['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
         self.assertEqual(manifest['storefrontChecks'], {'homepage': {'storeCode': 'default', 'pageType': 'homepage'}})
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as snapshot:
             receipt = json.loads(read_tar_file(snapshot, 'magelens-snapshot.json'))
         self.assertEqual(receipt['storefrontChecks'], manifest['storefrontChecks'])
 
@@ -1312,7 +1302,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
             self.put(path, '<?php $api_secret = "fixture_example";')
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as archive:
             self.assertTrue(set(excluded).isdisjoint(archive.getnames()))
             self.assertNotIn('omissions.json', archive.getnames())
         manifest = json.loads((self.output / 'manifest.json').read_text())
@@ -1327,7 +1317,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
         restored = self.root.parent / 'restored'
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as archive:
             self.assertNotIn(f'{directory}/credentials.json', archive.getnames())
             archive.extractall(restored)
         self.assertEqual(subprocess.check_output([PHP, str(restored / 'pub/index.php')], text=True), 'ready')
@@ -1359,7 +1349,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         (self.root / doc).symlink_to('../../README.md')
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as archive:
             self.assertTrue(set([*artifacts, launcher]).isdisjoint(archive.getnames()))
             self.assertEqual(read_tar_file(archive, doc), b'Package overview\n')
             for path in files:
@@ -1475,7 +1465,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         platform_check = self.put('vendor/composer/platform_check.php', '<?php')
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as snapshot:
             self.assertEqual(read_tar_file(snapshot, 'vendor/composer/platform_check.php'), platform_check.read_bytes())
 
     def test_both_generated_maps_must_register_declared_eager_files(self):
@@ -1501,7 +1491,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
 
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as snapshot:
             self.assertIn(eager_path, snapshot.getnames())
 
         self.output = self.output.with_name('export-with-stale-map')

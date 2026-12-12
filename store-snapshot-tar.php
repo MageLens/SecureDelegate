@@ -31,28 +31,25 @@ final class SnapshotTar
     private bool $gzipEnded = false;
 
     /** @param resource $stream */
-    private function __construct(private $stream, private ?InflateContext $inflater)
+    private function __construct(private $stream, private InflateContext $inflater)
     {
     }
 
-    public static function create(string $archive, string $payload, array $entries, bool $gzip): void
+    public static function create(string $archive, string $payload, array $entries): void
     {
         $target = fopen($archive, 'xb');
         if ($target === false) {
             throw new SnapshotError('Cannot create the snapshot TAR.');
         }
         try {
-            $filter = null;
-            if ($gzip) {
-                if (!defined('ZLIB_ENCODING_GZIP')) {
-                    throw new SnapshotError('Creating a gzip snapshot requires PHP zlib.');
-                }
-                $filter = stream_filter_append($target, 'zlib.deflate', STREAM_FILTER_WRITE, [
-                    'window' => ZLIB_ENCODING_GZIP, 'level' => 6,
-                ]);
-                if ($filter === false) {
-                    throw new SnapshotError('Cannot start gzip compression. Enable PHP zlib.');
-                }
+            if (!defined('ZLIB_ENCODING_GZIP')) {
+                throw new SnapshotError('Creating a gzip snapshot requires PHP zlib.');
+            }
+            $filter = stream_filter_append($target, 'zlib.deflate', STREAM_FILTER_WRITE, [
+                'window' => ZLIB_ENCODING_GZIP, 'level' => 6,
+            ]);
+            if ($filter === false) {
+                throw new SnapshotError('Cannot start gzip compression. Enable PHP zlib.');
             }
             foreach ($entries as $id => $entry) {
                 $path = $entry['path'];
@@ -77,7 +74,7 @@ final class SnapshotTar
                 self::write($target, str_repeat("\0", self::padding($entry['bytes'])));
             }
             self::write($target, str_repeat("\0", 2 * self::BLOCK));
-            if (($filter !== null && !stream_filter_remove($filter)) || !fflush($target)) {
+            if (!stream_filter_remove($filter) || !fflush($target)) {
                 throw new SnapshotError('Cannot finish the snapshot TAR.');
             }
         } finally {
@@ -115,21 +112,20 @@ final class SnapshotTar
      * Consume each entry's contents before advancing the archive iterator.
      * @return Generator<array{path: string, size: int, contents: Generator<int, string>, mode: int, directory: bool}>
      */
-    public static function entries(string $archive, bool $gzip): Generator
+    public static function entries(string $archive): Generator
     {
         $stream = fopen($archive, 'rb');
         if ($stream === false) {
             throw new SnapshotError('Cannot open the snapshot TAR.');
         }
         try {
-            $limit = $gzip ? self::MAX_GZIP_BYTES : self::MAX_ARCHIVE_BYTES;
-            if (($size = fstat($stream)['size'] ?? null) === null || $size > $limit) {
+            if (($size = fstat($stream)['size'] ?? null) === null || $size > self::MAX_GZIP_BYTES) {
                 throw new SnapshotError('The snapshot archive exceeds the supported bounds.');
             }
-            if ($gzip && !function_exists('inflate_init')) {
+            if (!function_exists('inflate_init')) {
                 throw new SnapshotError('Reading a gzip snapshot requires PHP zlib.');
             }
-            $inflater = $gzip ? inflate_init(ZLIB_ENCODING_GZIP) : null;
+            $inflater = inflate_init(ZLIB_ENCODING_GZIP);
             if ($inflater === false) {
                 throw new SnapshotError('Cannot start gzip decompression.');
             }
@@ -239,31 +235,24 @@ final class SnapshotTar
 
     private function read(int $size, bool $exact = true): string
     {
-        if ($size === 0) {
-            return '';
-        }
-        if ($this->inflater === null) {
-            $bytes = stream_get_contents($this->stream, $size);
-        } else {
-            // Assemble the requested bytes while keeping at most one inflate chunk in the buffer.
-            $bytes = '';
-            $remaining = $size;
-            while ($remaining > 0) {
-                if ($this->offset === strlen($this->buffer)) {
-                    if ($this->gzipEnded) {
-                        break;
-                    }
-                    $this->buffer = '';
-                    $this->offset = 0;
-                    $this->buffer = $this->inflateChunk();
+        // Assemble the requested bytes while keeping at most one inflate chunk in the buffer.
+        $bytes = '';
+        $remaining = $size;
+        while ($remaining > 0) {
+            if ($this->offset === strlen($this->buffer)) {
+                if ($this->gzipEnded) {
+                    break;
                 }
-                $length = min($remaining, strlen($this->buffer) - $this->offset);
-                $bytes .= substr($this->buffer, $this->offset, $length);
-                $this->offset += $length;
-                $remaining -= $length;
+                $this->buffer = '';
+                $this->offset = 0;
+                $this->buffer = $this->inflateChunk();
             }
+            $length = min($remaining, strlen($this->buffer) - $this->offset);
+            $bytes .= substr($this->buffer, $this->offset, $length);
+            $this->offset += $length;
+            $remaining -= $length;
         }
-        if ($bytes === false || ($exact && strlen($bytes) !== $size)) {
+        if ($exact && $remaining !== 0) {
             throw new SnapshotError('The snapshot TAR is truncated.');
         }
         return $bytes;

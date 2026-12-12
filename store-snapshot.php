@@ -528,16 +528,15 @@ REGEX;
         return $directory . '/findings.json';
     }
 
-    private function archive(array $receipt, bool $gzip): array
+    private function archive(array $receipt): array
     {
         removeSnapshotStage($this->work . '/scan');
         $directory = $this->work . '/result';
-        $format = $gzip ? 'tar.gz' : 'tar';
-        $filename = "snapshot.$format";
+        $filename = 'snapshot.tar.gz';
         $archive = "$directory/$filename";
-        SnapshotTar::create($archive, $this->work . '/payload', $this->entries, $gzip);
+        SnapshotTar::create($archive, $this->work . '/payload', $this->entries);
         $count = 0;
-        foreach (SnapshotTar::entries($archive, $gzip) as $archived) {
+        foreach (SnapshotTar::entries($archive) as $archived) {
             $entry = $this->entries[++$count] ?? null;
             if ($entry === null || $archived['directory'] || $archived['path'] !== $entry['path'] || $archived['mode'] !== $entry['mode']) {
                 throw new SnapshotError('The finished TAR inventory differs from the scanned inventory.');
@@ -560,11 +559,8 @@ REGEX;
         }
         $this->write("result/$filename.sha256", "$digest  $filename\n");
         $manifest = [...$receipt,
-            'format' => $format, 'archiveSha256' => $digest, 'archiveBytes' => $size, 'expandedBytes' => $this->bytes,
+            'format' => 'tar.gz', 'archiveSha256' => $digest, 'archiveBytes' => $size, 'expandedBytes' => $this->bytes,
             'files' => array_values($this->entries)];
-        if (!$gzip) {
-            $manifest += ['tarSha256' => $digest, 'tarBytes' => $size];
-        }
         if ($this->omissions !== []) {
             $manifest['omissions'] = $this->omissions;
         }
@@ -769,7 +765,7 @@ REGEX;
         }
     }
 
-    public function export(?string $store, ?string $home, ?array $urls, ?SnapshotNames $names, bool $preview, bool $gzip): ?array
+    public function export(?string $store, ?string $home, ?array $urls, ?SnapshotNames $names, bool $preview): ?array
     {
         foreach (self::REQUIRED as $path) {
             $info = $this->inspect($path, true);
@@ -809,7 +805,7 @@ REGEX;
         $this->scan();
         $this->checkComposer();
         if ($names === null) {
-            return $this->archive($receipt, $gzip);
+            return $this->archive($receipt);
         }
 
         // The original scan has passed. Keep the two inventories separate and release the original bytes as we go.
@@ -869,7 +865,7 @@ REGEX;
             throw new SnapshotError('The masking rules change the snapshot configuration schema or its supported settings.');
         }
         $names->preview();
-        return $preview ? null : $masked->archive($maskedReceipt, gzip: true);
+        return $preview ? null : $masked->archive($maskedReceipt);
     }
 
     private static function checkedMaskedReceipt(array $receipt, string $bytes): array
@@ -979,7 +975,7 @@ function snapshotMain(array $arguments): void
     }
 
     $packaged = str_starts_with(__DIR__, 'phar://');
-    $automatic = $packaged && (count($arguments) === 1 || array_slice($arguments, 1) === ['--gzip']);
+    $automatic = $packaged && count($arguments) === 1;
     $root = realpath(getcwd() ?: '');
     if (!$root || $root === '/') {
         throw new SnapshotError('Run SecureDelegate from the root of the installed Magento build.');
@@ -995,19 +991,15 @@ function snapshotMain(array $arguments): void
         }
     }
     $scannerPath = isset($options[0]) && !str_starts_with($options[0], '--') ? array_shift($options) : null;
-    $gzip = $automatic ? $command === '--gzip' : ($options[0] ?? '') === '--gzip';
-    if (!$automatic && $gzip) {
-        array_shift($options);
-    }
     $preview = ($options[0] ?? '') === '--preview-names';
     $mask = ($options[0] ?? '') === '--mask-names';
     if ((!$automatic && count($arguments) < 3) || (!$packaged && $scannerPath === null)
         || count($options) !== ($preview ? 2 : ($mask ? 3 : 0))) {
         $scannerUsage = $packaged ? '[/absolute/path/to/gitleaks]' : '/absolute/path/to/gitleaks';
         throw new SnapshotError(snapshotUsagePrefix($arguments[0]) . 'STORE_CODE /new/output-dir [HOMEPAGE_URL] '
-            . $scannerUsage . ' [--gzip] [--preview-names /rules.json | --mask-names /rules.json /mapping]'
-            . "\n--mask-names writes snapshot.tar.gz and its recovery file."
-            . ($packaged ? "\nRun from the installed Magento root with no arguments or --gzip for automatic export." : ''));
+            . $scannerUsage . ' [--preview-names /rules.json | --mask-names /rules.json /mapping]'
+            . "\nExports write snapshot.tar.gz. --mask-names also writes a recovery file."
+            . ($packaged ? "\nRun from the installed Magento root with no arguments for automatic export." : ''));
     }
     $store = $automatic ? null : $arguments[1];
     $destination = $automatic ? snapshotAutomaticOutput($root) : $arguments[2];
@@ -1050,7 +1042,7 @@ function snapshotMain(array $arguments): void
             throw new SnapshotError('Keep the masking rules outside the Magento build.');
         }
         $result = (new StoreSnapshot($root, $stage, $scanner, $output . '.findings', $key))->export(
-            $store, $home, $urls, $names, $preview, $gzip,
+            $store, $home, $urls, $names, $preview,
         );
         if ($result === null) {
             return;
