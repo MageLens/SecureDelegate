@@ -1,5 +1,6 @@
 # Copyright (c)  MageLens
 
+import gzip
 import hashlib
 import json
 import os
@@ -208,6 +209,16 @@ INSERT INTO {prefix}url_rewrite VALUES ('product', 12, 7, 'product.html'),
             self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
             self.assertNotIn('app/etc/env.php', archive.getnames())
         self.assertNotIn(CANARY, result.stdout + result.stderr)
+        if PHAR:
+            self.server.requests.clear()
+            compressed = subprocess.run([*EXPORTER, '--gzip'], cwd=self.root, stdin=subprocess.DEVNULL,
+                                        text=True, capture_output=True,
+                                        env={**os.environ, 'HOME': str(self.root.parent)}, timeout=60)
+            self.assertEqual(compressed.returncode, 0, compressed.stderr)
+            self.assertEqual(self.server.requests, list(pages))
+            gzip_output = next(self.root.parent.glob('securedelegate-*/snapshot.tar.gz'))
+            self.assertIn(str(gzip_output), compressed.stdout)
+            self.assertEqual(gzip.decompress(gzip_output.read_bytes()), (output / 'snapshot.tar').read_bytes())
 
         schema.write_text(f"INSERT INTO {prefix}url_rewrite VALUES "
                           "('product', 13, 7, 'another-friendly-url.html'), "
@@ -940,6 +951,9 @@ echo Acmeline\Badge\Block\Acmeline::html();
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         self.assertEqual(manifest['tarSha256'], digest)
         self.assertEqual(manifest['tarBytes'], archive.stat().st_size)
+        self.assertEqual(manifest['format'], 'tar')
+        self.assertEqual(manifest['archiveSha256'], digest)
+        self.assertEqual(manifest['archiveBytes'], archive.stat().st_size)
         self.assertEqual(manifest['storeCode'], 'default')
         self.assertEqual(manifest['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
         self.assertNotIn('storefrontChecks', manifest)
@@ -992,6 +1006,108 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual((restored / path).read_bytes(), source.read_bytes())
         self.assertEqual((restored / path).stat().st_mode & 0o777, 0o700)
         self.assertEqual((restored / empty_path).read_bytes(), b'')
+
+    def test_gzip_round_trip_matches_masked_tar_and_restores_zip_kit(self):
+        names, mapping = self.masking_inputs()
+        path = f"lib/web/{'a' * 140}/Acmeline-{'b' * 110}.js"
+        self.put(path, '// Acmeline\n').chmod(0o755)
+        self.put('lib/web/series.js', '/*\n' + '\n'.join(str(number ** 3) for number in range(4096)) + '\n*/\n')
+        result = self.mask_export(names, mapping.with_name('tar.recovery'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plain = self.output / 'snapshot.tar'
+
+        self.output = self.output.with_name('compressed')
+        result = self.run_export(extra=('--gzip', '--mask-names', str(names), str(mapping)), key='a1' * 32)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
+        archive = self.output / 'snapshot.tar.gz'
+        payload = archive.read_bytes()
+        self.assertGreater(len(payload), 4096)
+        digest = hashlib.sha256(payload).hexdigest()
+        manifest = json.loads((self.output / 'manifest.json').read_text())
+        self.assertIn(f'Review {archive}', result.stdout)
+        self.assertIn('snapshot.tar.gz.sha256', result.stdout)
+        self.assertEqual((self.output / 'snapshot.tar.gz.sha256').read_text(), f'{digest}  snapshot.tar.gz\n')
+        self.assertEqual(manifest['format'], 'tar.gz')
+        self.assertEqual(manifest['archiveBytes'], len(payload))
+        self.assertEqual(manifest['archiveSha256'], digest)
+        self.assertNotIn('tarSha256', manifest)
+        self.assertFalse((self.output / 'snapshot.tar').exists())
+        self.assertEqual(gzip.decompress(payload), plain.read_bytes())
+        with tarfile.open(archive, 'r:gz') as snapshot:
+            self.assertEqual(snapshot.getnames(), [file['path'] for file in manifest['files']])
+            self.assertEqual(manifest['expandedBytes'], sum(member.size for member in snapshot))
+            for entry, member in zip(manifest['files'], snapshot, strict=True):
+                self.assertEqual((entry['mode'], entry['bytes']), (member.mode, member.size))
+                self.assertEqual(entry['sha256'], hashlib.sha256(read_tar_file(snapshot, member)).hexdigest())
+            executable = snapshot.getmember(path.replace('Acmeline', alias))
+            self.assertEqual(executable.mode, 0o755)
+            self.assertEqual(read_tar_file(snapshot, executable), f'// {alias}\n'.encode())
+            kit = self.root.parent / 'kit.zip'
+            with zipfile.ZipFile(kit, 'w') as bundle:
+                bundle.writestr('magelens/manifest.json', json.dumps({'sourceSnapshotSha256': digest}))
+                bundle.writestr('tests/badge.spec.js', f'// {alias}\n')
+                for composer in ('composer.json', 'composer.lock'):
+                    bundle.writestr(f'src/{composer}', read_tar_file(snapshot, composer))
+
+        restored = self.root.parent / 'restored-source'
+        result = self.restore('restore-snapshot', mapping, archive, restored)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((restored / path).read_text(), '// Acmeline\n')
+        self.assertEqual((restored / path).stat().st_mode & 0o777, 0o700)
+        restored_kit = self.root.parent / 'restored-kit'
+        result = self.restore('restore-kit', mapping, archive, restored_kit, kit=kit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((restored_kit / 'tests/badge.spec.js').read_text(), '// Acmeline\n')
+        self.assertEqual(json.loads((restored_kit / 'magelens/manifest.json').read_text())['sourceSnapshotSha256'], digest)
+
+        modified = self.root.parent / 'modified'
+        # Change the gzip header without changing the decompressed bytes.
+        modified.write_bytes(payload[:4] + bytes([payload[4] ^ 1]) + payload[5:])
+        self.assertEqual(gzip.decompress(modified.read_bytes()), plain.read_bytes())
+        rejected = self.root.parent / 'rejected'
+        for mode, bundle in [('restore-snapshot', None), ('restore-kit', kit)]:
+            result = self.restore(mode, mapping, modified, rejected, kit=bundle)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn('does not match the authenticated recovery mapping', result.stderr)
+            self.assertFalse(rejected.exists())
+
+    def test_gzip_restore_rejects_bad_streams_and_tar_with_matching_digest(self):
+        result = self.run_export(extra=('--gzip',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = (self.output / 'snapshot.tar.gz').read_bytes()
+        tar = gzip.decompress(payload)
+        oversized = tarfile.TarInfo('lib/oversized.js')
+        oversized.size = 24_000_001
+        bad_inputs = {
+            'truncated-gzip': (payload[:-1], 'gzip stream is truncated'),
+            'bad-crc': (payload[:-8] + bytes([payload[-8] ^ 1]) + payload[-7:], 'gzip stream is corrupt'),
+            'extra-member': (payload + gzip.compress(b''), 'gzip stream has trailing data'),
+            'incomplete-tar': (gzip.compress(tar[:-512]), 'TAR is truncated'),
+            'oversized-entry': (gzip.compress(oversized.tobuf()), 'TAR exceeds the supported bounds'),
+        }
+        source = self.root.parent / 'snapshot'
+        kit = self.root.parent / 'kit.zip'
+        mapping = self.root.parent / 'recovery.sealed'
+        output = self.root.parent / 'rejected'
+        for label, (archive, error) in bad_inputs.items():
+            with self.subTest(label=label):
+                source.write_bytes(archive)
+                digest = hashlib.sha256(archive).hexdigest()
+                subprocess.run([PHP, '-r', "class SnapshotError extends RuntimeException {} "
+                                "require $argv[1]; (new SnapshotNames([['name' => 'Acmeline', 'alias' => 'Aaaaaaaa']]))"
+                                "->seal($argv[2], hex2bin(str_repeat('a1', 32)), $argv[3]);",
+                                str(COLLECTOR.with_name('store-snapshot-names.php')), str(mapping), digest], check=True)
+                with zipfile.ZipFile(kit, 'w') as bundle:
+                    self.write_kit_manifest(bundle, source)
+                    bundle.writestr('tests/badge.spec.js', '// fixture')
+                for mode, bundle in [('restore-snapshot', None), ('restore-kit', kit)]:
+                    result = self.restore(mode, mapping, source, output, kit=bundle)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
+                mapping.unlink()
 
     def test_storefront_checks_run_before_reading_configuration_or_copying(self):
         self.put('app/etc/config.php', '<?php throw new Exception();')
