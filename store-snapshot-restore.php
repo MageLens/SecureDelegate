@@ -201,11 +201,30 @@ final class SnapshotRestore
 
     private static function readContents(iterable $chunks): string
     {
-        $bytes = '';
-        foreach ($chunks as $chunk) {
-            $bytes .= $chunk;
+        if (is_array($chunks)) {
+            return implode('', $chunks);
         }
-        return $bytes;
+        // TAR entries can reach the size limit. Spool chunks before allocating the final string once.
+        $stream = fopen('php://temp', 'w+b');
+        if ($stream === false) {
+            throw new SnapshotError('Cannot open a private restore buffer.');
+        }
+        try {
+            $length = 0;
+            foreach ($chunks as $chunk) {
+                if (fwrite($stream, $chunk) !== strlen($chunk)) {
+                    throw new SnapshotError('Cannot write a private restore buffer.');
+                }
+                $length += strlen($chunk);
+            }
+            if (!rewind($stream) || ($bytes = stream_get_contents($stream, $length)) === false
+                || strlen($bytes) !== $length) {
+                throw new SnapshotError('Cannot read a private restore buffer.');
+            }
+            return $bytes;
+        } finally {
+            fclose($stream);
+        }
     }
 
     private static function restoreEntries(iterable $entries, SnapshotNames $names, string $result, ?string $lockPath,

@@ -58,12 +58,12 @@ final class SnapshotPhpCompatibility
         if ($packaged && $architecture !== null) {
             foreach (self::MINORS as $minor) {
                 $name = "php-$minor-linux-$architecture";
-                $entry = __DIR__ . '/php-linters/' . $name;
+                $entry = __DIR__ . '/php-linters/' . $name . '.gz';
                 if (!is_file($entry)) {
                     throw new SnapshotError("The SecureDelegate PHAR is missing its PHP $minor linter. Rebuild or replace it.");
                 }
                 $binary = dirname($this->payload) . '/' . $name;
-                snapshotExtractBundledExecutable($entry, $binary, "PHP $minor linter");
+                snapshotExtractBundledExecutable($entry, $binary, "PHP $minor linter", gzip: true);
                 $linters[$minor] = [$binary, $this->probeLinter($binary, $minor)];
             }
         } elseif (!$packaged) {
@@ -164,7 +164,7 @@ final class SnapshotPhpCompatibility
         }
         $files = [];
         foreach ($this->entries as $id => $entry) {
-            if (str_starts_with($entry['path'], 'app/code/') && preg_match('/\.(?:php|phtml)\z/iD', $entry['path'])) {
+            if (StoreSnapshot::lintedPhpPath($entry['path'])) {
                 $files[] = (string) $id;
             }
         }

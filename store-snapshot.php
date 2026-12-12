@@ -67,6 +67,11 @@ final class StoreSnapshot
         return $path === $directory || str_starts_with($path, $directory . '/');
     }
 
+    public static function lintedPhpPath(string $path): bool
+    {
+        return str_starts_with($path, 'app/code/') && preg_match('/\.(?:php|phtml)\z/iD', $path) === 1;
+    }
+
     private static function url(string $url): array
     {
         $parts = parse_url($url);
@@ -342,8 +347,8 @@ REGEX;
             if (!link("{$this->work}/payload/{$id}", "{$this->work}/scan/{$id}.txt")) {
                 throw new SnapshotError('Cannot stage an empty file for secret scanning.');
             }
-        } else {
-            $this->write("scan/{$id}.txt", "\n" . $bytes);
+        } elseif (file_put_contents("{$this->work}/scan/{$id}.txt", ["\n", $bytes]) !== strlen($bytes) + 1) {
+            throw new SnapshotError('Cannot write private snapshot staging.');
         }
     }
 
@@ -855,7 +860,7 @@ REGEX;
                 }
                 [$path, $bytes] = $names->maskComposerLock($bytes, $composer, $maskedComposer);
             } else {
-                [$path, $bytes] = $names->mask($entry['path'], $bytes);
+                [$path, $bytes] = $names->mask($entry['path'], $bytes, deferPhpLint: !$preview);
             }
             if ($entry['path'] === 'magelens-snapshot.json') {
                 $maskedReceipt = self::checkedMaskedReceipt($receipt, $bytes);
@@ -871,6 +876,7 @@ REGEX;
                 $prefix .= '/';
             }
             $masked->stage($path, $bytes, $entry['mode']);
+            unset($bytes);
             if (!unlink($original)) {
                 throw new SnapshotError('Cannot discard original private staging bytes.');
             }
@@ -981,10 +987,23 @@ function snapshotLinuxArchitecture(): ?string
     } : null;
 }
 
-function snapshotExtractBundledExecutable(string $entry, string $output, string $name): void
+function snapshotExtractBundledExecutable(string $entry, string $output, string $name, bool $gzip = false): void
 {
-    if (!copy($entry, $output) || !chmod($output, 0700)) {
-        throw new SnapshotError("Cannot unpack bundled $name into private staging.");
+    $input = @fopen($entry, 'rb');
+    $file = @fopen($output, 'xb');
+    try {
+        if ($input === false || $file === false
+            || ($gzip && stream_filter_append($input, 'zlib.inflate', STREAM_FILTER_READ, ['window' => 31]) === false)
+            || !stream_copy_to_stream($input, $file) || !chmod($output, 0700)) {
+            throw new SnapshotError("Cannot unpack bundled $name into private staging.");
+        }
+    } finally {
+        if ($input !== false) {
+            fclose($input);
+        }
+        if ($file !== false) {
+            fclose($file);
+        }
     }
 }
 

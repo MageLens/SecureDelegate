@@ -1124,6 +1124,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
             self.put(path, contents)
             styles[path] = hashlib.sha256(contents.encode()).hexdigest()
         self.put('lib/web/name-badge.js', '// Acmeline\n')
+        self.put('app/code/Acmeline/Badge/Label.php', "<?php function label(): string { return 'badge'; }")
         php_options = ('-d', 'memory_limit=64M')
         result = self.run_export(php_options=php_options)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1520,7 +1521,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
 
     @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
     def test_php_compatibility_reports_each_minor_and_blocks_pipe_for_the_default_target(self):
-        path = self.put('app/code/Merchant/Addon/Pipe.php', '<?php function format($value) { return $value |> trim(...); }')
+        path = self.put('app/code/Acmeline/Addon/Pipe.php',
+                        '<?php function formatAcmeline($value) { return $value |> trim(...); }')
         result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': ''})
         report = self.php_report(result, blocked=True)
         versions = report['source']['versions']
@@ -1537,6 +1539,17 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual(report['source']['versions']['8.4']['status'], 'failed')
         self.assertEqual(report['source']['versions']['8.5']['status'], 'passed')
         self.assertTrue((self.output / 'snapshot.tar.gz.sha256').is_file())
+
+        self.output = self.output.with_name('masked-export')
+        names, mapping = self.masking_inputs()
+        result = self.mask_export(names, mapping, environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.5.13'})
+        report = self.php_report(result, blocked=False)
+        self.assertEqual(report['source']['versions']['8.5']['status'], 'passed')
+        self.assertTrue(mapping.is_file())
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as archive:
+            masked, = [name for name in archive.getnames() if name.endswith('/Pipe.php')]
+            self.assertNotIn('Acmeline', masked)
+            self.assertNotIn(b'Acmeline', read_tar_file(archive, masked))
 
     def test_php_compatibility_classifies_compile_warnings_and_deprecations(self):
         module = 'app/code/Merchant/Addon'

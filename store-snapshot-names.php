@@ -246,7 +246,7 @@ final class SnapshotNames
         }
     }
 
-    private function substitute(string $value, string $path, bool $isPath, bool $restore): string
+    private function substitute(string $value, string $path, bool $isPath, bool $restore, bool $validate = true): string
     {
         $source = $restore ? $this->aliases : $this->originals;
         $destination = $restore ? $this->originals : $this->aliases;
@@ -281,19 +281,21 @@ final class SnapshotNames
             $result) !== $value) {
             throw new SnapshotError("Name substitution introduced an ambiguous alias ({$location}).");
         }
-        if ($result !== $value && !$isPath) {
+        if ($result !== $value && !$isPath && $validate) {
             self::validateSyntax($path, $result, $location);
         }
         return $result;
     }
 
-    public function mask(string $path, string $bytes): array
+    public function mask(string $path, string $bytes, bool $deferPhpLint = false): array
     {
         $maskedPath = $this->substitute($path, $path, true, false);
         if (pathinfo($path, PATHINFO_EXTENSION) !== pathinfo($maskedPath, PATHINFO_EXTENSION)) {
             throw new SnapshotError('A masking rule would change a file extension (path SHA-256 ' . hash('sha256', $path) . ').');
         }
-        return [$maskedPath, $this->substitute($bytes, $path, false, false)];
+        // The export lints staged custom PHP with the target engine after all substitutions.
+        $validate = !$deferPhpLint || !StoreSnapshot::lintedPhpPath($maskedPath);
+        return [$maskedPath, $this->substitute($bytes, $path, false, false, $validate)];
     }
 
     public function maskComposerLock(string $bytes, string $composer, string $maskedComposer): array

@@ -56,12 +56,17 @@ foreach ($binaries as $file) {
     $archive["gitleaks/$file"]->compress(Phar::GZ);
 }
 foreach ($linterFiles as $file) {
-    $archive->addFile("$linters/$file", "php-linters/$file");
-    if (!str_ends_with($file, '-LICENSE')) {
-        $archive["php-linters/$file"]->compress(Phar::GZ);
+    if (str_ends_with($file, '-LICENSE')) {
+        $archive->addFile("$linters/$file", "php-linters/$file");
+        continue;
     }
+    // Compress the payload inside an uncompressed PHAR entry so extraction can stream it.
+    $archive->addFromString("php-linters/$file.gz", gzencode(file_get_contents("$linters/$file"), 9));
 }
 $archive->addFile(__DIR__ . '/third-party/musl/COPYRIGHT', 'php-linters/musl-COPYRIGHT');
+foreach (['10.42', '10.44'] as $version) {
+    $archive->addFile(__DIR__ . "/third-party/pcre2/LICENCE-$version", "php-linters/pcre2-LICENCE-$version");
+}
 $archive->addFile(__DIR__ . '/LICENSE', 'LICENSE');
 $archive->addFile("$bundle/LICENSE", 'gitleaks/LICENSE');
 $archive->setStub(<<<'PHP'

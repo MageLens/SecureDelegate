@@ -49,7 +49,7 @@ sapi/cli/php -n -d error_reporting=-1 -l lint-probe.php
 install -m 755 sapi/cli/php "$bundle/$name"
 install -m 644 LICENSE "$bundle/$name-LICENSE"
 for notice in Zend/LICENSE Zend/asm/LICENSE TSRM/LICENSE ext/date/lib/LICENSE.rst \
-    ext/pcre/pcre2lib/LICENCE ext/pcre/pcre2lib/LICENCE.md ext/standard/libavifinfo/LICENSE; do
+    ext/standard/libavifinfo/LICENSE ext/lexbor/LICENSE ext/uri/uriparser/COPYING.BSD-3-Clause; do
     if [[ -f $notice ]]; then
         printf '\n--- %s ---\n\n' "$notice" >> "$bundle/$name-LICENSE"
         cat "$notice" >> "$bundle/$name-LICENSE"
