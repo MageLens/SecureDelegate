@@ -225,15 +225,23 @@ final class SnapshotTar
         if ($this->inflater === null) {
             $bytes = stream_get_contents($this->stream, $size);
         } else {
-            if (strlen($this->buffer) - $this->offset < $size) {
-                $this->buffer = substr($this->buffer, $this->offset);
-                $this->offset = 0;
-                while (strlen($this->buffer) < $size && !$this->gzipEnded) {
-                    $this->buffer .= $this->inflateChunk();
+            // Assemble the requested bytes while keeping at most one inflate chunk in the buffer.
+            $bytes = '';
+            $remaining = $size;
+            while ($remaining > 0) {
+                if ($this->offset === strlen($this->buffer)) {
+                    if ($this->gzipEnded) {
+                        break;
+                    }
+                    $this->buffer = '';
+                    $this->offset = 0;
+                    $this->buffer = $this->inflateChunk();
                 }
+                $length = min($remaining, strlen($this->buffer) - $this->offset);
+                $bytes .= substr($this->buffer, $this->offset, $length);
+                $this->offset += $length;
+                $remaining -= $length;
             }
-            $bytes = substr($this->buffer, $this->offset, $size);
-            $this->offset += strlen($bytes);
         }
         if ($bytes === false || ($exact && strlen($bytes) !== $size)) {
             throw new SnapshotError('The snapshot TAR is truncated.');

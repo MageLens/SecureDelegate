@@ -127,9 +127,9 @@ return array(
         target.write_text(text)
         return target
 
-    def run_export(self, urls=None, scanner=None, store='default', extra=(), key=None):
+    def run_export(self, urls=None, scanner=None, store='default', extra=(), key=None, php_options=()):
         scanners = [scanner] if scanner else ([] if PHAR else [SCANNER])
-        return subprocess.run([*EXPORTER, store, str(self.output),
+        return subprocess.run([PHP, *php_options, EXPORTER[1], store, str(self.output),
                                *(urls or self.urls()), *scanners, *extra], cwd=self.root,
                               input=key, text=True, capture_output=True, timeout=60)
 
@@ -362,10 +362,17 @@ INSERT INTO {prefix}core_config_data VALUES
     def mask_export(self, names, mapping, key='a1' * 32, **kwargs):
         return self.run_export(extra=('--mask-names', str(names), str(mapping)), key=key, **kwargs)
 
-    def restore(self, mode, mapping, archive, output, kit=None, key='a1' * 32):
+    def restore(self, mode, mapping, archive, output, kit=None, key='a1' * 32, php_options=()):
         inputs = [str(kit)] if kit is not None else []
-        return subprocess.run([*EXPORTER, mode, str(mapping), str(archive), *inputs, str(output)],
+        return subprocess.run([PHP, *php_options, EXPORTER[1], mode, str(mapping), str(archive), *inputs, str(output)],
                               cwd=self.root, input=key, text=True, capture_output=True, timeout=60)
+
+    @staticmethod
+    def seal_snapshot_digest(mapping, digest, name='Acmeline', alias='Aaaaaaaa'):
+        subprocess.run([PHP, '-r', "class SnapshotError extends RuntimeException {} "
+                        "require $argv[1]; (new SnapshotNames([['name' => $argv[3], 'alias' => $argv[4]]]))"
+                        "->seal($argv[2], hex2bin(str_repeat('a1', 32)), $argv[5]);",
+                        str(COLLECTOR.with_name('store-snapshot-names.php')), str(mapping), name, alias, digest], check=True)
 
     @staticmethod
     def write_kit_manifest(bundle, snapshot):
@@ -733,10 +740,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         alias = match[0]
         name = f'{alias[0]}xyz'
         mapping = self.root.parent / 'recovery.sealed'
-        subprocess.run([PHP, '-r', "class SnapshotError extends RuntimeException {} "
-                        "require $argv[1]; (new SnapshotNames([['name' => $argv[3], 'alias' => $argv[4]]]))"
-                        "->seal($argv[2], hex2bin(str_repeat('a1', 32)), $argv[5]);",
-                        str(COLLECTOR.with_name('store-snapshot-names.php')), str(mapping), name, alias, digest], check=True)
+        self.seal_snapshot_digest(mapping, digest, name, alias)
         restored_source = self.root.parent / 'restored-legacy-snapshot'
         result = self.restore('restore-snapshot', mapping, archive, restored_source)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -750,6 +754,41 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads((restored / 'delivery/manifest.json').read_text())['sourceSnapshotSha256'], digest)
         self.assertIn(f'#{name}-badge', (restored / 'tests/badge.spec.js').read_text())
+
+    def test_restore_kit_uses_digest_only_for_large_tar_and_legacy_zip(self):
+        if subprocess.run([PHP, '-r', "exit(function_exists('posix_setrlimit') ? 0 : 1);"]).returncode:
+            self.skipTest('Requires PHP POSIX to limit the size of files written during restore')
+        # A restore may write the small kit and restored tests, but cannot copy either 16 MiB source.
+        limit = self.put('file-limit.php', "<?php if (!posix_setrlimit(POSIX_RLIMIT_FSIZE, 12582912, 12582912)) exit(2);")
+        php_options = ('-d', f'auto_prepend_file={limit}')
+        large = self.put('large.css', ' ' * (16 * 1024 * 1024))
+        tar_source = self.root.parent / 'source.tar'
+        zip_source = self.root.parent / 'source.zip'
+        with tarfile.open(tar_source, 'w') as archive:
+            archive.add(large, arcname='lib/large.css')
+        with zipfile.ZipFile(zip_source, 'w') as archive:
+            archive.write(large, arcname='lib/large.css')
+
+        for source in (tar_source, zip_source):
+            with self.subTest(format=source.suffix):
+                kit = source.with_suffix(source.suffix + '.kit.zip')
+                with zipfile.ZipFile(kit, 'w') as bundle:
+                    self.write_kit_manifest(bundle, source)
+                    bundle.writestr('tests/badge.spec.js', '// Aaaaaaaa\n')
+                mapping = source.with_suffix(source.suffix + '.recovery')
+                self.seal_snapshot_digest(mapping, hashlib.sha256(source.read_bytes()).hexdigest())
+                restored = source.with_suffix(source.suffix + '.restored')
+                result = self.restore('restore-kit', mapping, source, restored, kit=kit, php_options=php_options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((restored / 'tests/badge.spec.js').read_text(), '// Acmeline\n')
+                with source.open('ab') as stream:
+                    stream.write(b'modified')
+                rejected = source.with_suffix(source.suffix + '.rejected')
+                result = self.restore('restore-kit', mapping, source, rejected, kit=kit, php_options=php_options)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('does not match the authenticated recovery mapping', result.stderr)
+                self.assertFalse(rejected.exists())
+                self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
 
     def test_restore_kit_rejects_an_inconsistent_original_inventory(self):
         names, mapping = self.masking_inputs()
@@ -1072,6 +1111,40 @@ echo Acmeline\Badge\Block\Acmeline::html();
             self.assertIn('does not match the authenticated recovery mapping', result.stderr)
             self.assertFalse(rejected.exists())
 
+    def test_gzip_export_and_restore_with_large_entries_under_memory_limit(self):
+        names, mapping = self.masking_inputs()
+        styles = {}
+        for name in ('first', 'second'):
+            path = f'lib/web/{name}.css'
+            rule = f'.{name} {{ display: block; }}\n'
+            contents = (rule * (22_000_000 // len(rule) + 1))[:22_000_000]
+            self.put(path, contents)
+            styles[path] = hashlib.sha256(contents.encode()).hexdigest()
+        self.put('lib/web/badge.js', '// Acmeline\n')
+        php_options = ('-d', 'memory_limit=64M')
+        result = self.run_export(extra=('--gzip', '--mask-names', str(names), str(mapping)), key='a1' * 32,
+                                 php_options=php_options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        archive = self.output / 'snapshot.tar.gz'
+        restored = self.root.parent / 'restored-large'
+        result = self.restore('restore-snapshot', mapping, archive, restored, php_options=php_options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((restored / 'lib/web/badge.js').read_text(), '// Acmeline\n')
+        for path, digest in styles.items():
+            self.assertEqual(hashlib.sha256((restored / path).read_bytes()).hexdigest(), digest)
+        self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
+
+        truncated = self.root.parent / 'truncated.tar.gz'
+        truncated.write_bytes(archive.read_bytes()[:-1])
+        broken_mapping = self.root.parent / 'truncated.recovery'
+        self.seal_snapshot_digest(broken_mapping, hashlib.sha256(truncated.read_bytes()).hexdigest())
+        rejected = self.root.parent / 'rejected-large'
+        result = self.restore('restore-snapshot', broken_mapping, truncated, rejected, php_options=php_options)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('gzip stream is truncated', result.stderr)
+        self.assertFalse(rejected.exists())
+        self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
+
     def test_gzip_restore_rejects_bad_streams_and_tar_with_matching_digest(self):
         result = self.run_export(extra=('--gzip',))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1094,10 +1167,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
             with self.subTest(label=label):
                 source.write_bytes(archive)
                 digest = hashlib.sha256(archive).hexdigest()
-                subprocess.run([PHP, '-r', "class SnapshotError extends RuntimeException {} "
-                                "require $argv[1]; (new SnapshotNames([['name' => 'Acmeline', 'alias' => 'Aaaaaaaa']]))"
-                                "->seal($argv[2], hex2bin(str_repeat('a1', 32)), $argv[3]);",
-                                str(COLLECTOR.with_name('store-snapshot-names.php')), str(mapping), digest], check=True)
+                self.seal_snapshot_digest(mapping, digest)
                 with zipfile.ZipFile(kit, 'w') as bundle:
                     self.write_kit_manifest(bundle, source)
                     bundle.writestr('tests/badge.spec.js', '// fixture')

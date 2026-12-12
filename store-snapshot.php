@@ -545,6 +545,7 @@ REGEX;
             if (strlen($archived['bytes']) !== $entry['bytes'] || hash('sha256', $archived['bytes']) !== $entry['sha256']) {
                 throw new SnapshotError('The finished TAR bytes differ from the scanned files.');
             }
+            unset($archived);
         }
         if ($count !== count($this->entries)) {
             throw new SnapshotError('The finished TAR inventory differs from the scanned inventory.');
