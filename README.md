@@ -6,27 +6,25 @@ Copyright (c)  MageLens
 
 SecureDelegate is a local tool for preparing an installed Magento build for MageLens test generation. Run the PHP PHAR to create a snapshot with the code and runtime files needed for the selected store view. You can mask selected company, brand or project names in the exported code. The snapshot excludes Git metadata and history, Composer `auth.json`, private keys and database dumps. Masking rules, keys and recovery files stay with you. Review the archive locally before sharing it.
 
-## Quick start for v1.3.0
+## Quick start
 
-Download the public PHAR and run it from the root of your installed Magento build. [Download SecureDelegate v1.3.0](https://github.com/MageLens/SecureDelegate/releases/download/v1.3.0/securedelegate-1.3.0.phar)
-
-```sh
-php /path/to/securedelegate-1.3.0.phar
-```
-
-SecureDelegate selects the default active storefront, tests the homepage, a product detail page and a category listing page, then prints the path to `snapshot.tar`. From the output directory, run `sha256sum -c snapshot.tar.sha256` to verify it.
-
-For a local gzip export with v1.3.0, run `php /path/to/securedelegate-1.3.0.phar --gzip` and verify the result with `sha256sum -c snapshot.tar.gz.sha256` from its output directory. [v1.3.0 release notes](https://github.com/MageLens/SecureDelegate/releases/tag/v1.3.0)
-
-## Quick start for v1.4.0 (unreleased)
-
-Build the PHAR from this checkout to try gzip-only exports. Run it from the root of your installed Magento build. [PHAR build instructions](#focused-local-verification)
+Download the latest public PHAR and run it from the root of your installed Magento build. Use the filename of the PHAR you downloaded. [Latest SecureDelegate release](https://github.com/MageLens/SecureDelegate/releases/latest)
 
 ```sh
 php /path/to/securedelegate.phar
 ```
 
-The command prints the path to `snapshot.tar.gz`. From the output directory, run `sha256sum -c snapshot.tar.gz.sha256` to verify it. Use the v1.3.0 default export for hosted uploads while gzip support rolls out. [Rollout tracker](https://github.com/MageLens/SecureDelegate/issues/9)
+SecureDelegate selects the default active storefront, tests the homepage, a product detail page and a category listing page, then prints the path to the snapshot. Use the checksum command for your PHAR version from the output directory.
+
+### v1.4.0
+
+The command writes `snapshot.tar.gz`. Verify it with `sha256sum -c snapshot.tar.gz.sha256`. To try gzip-only exports before the release, build the PHAR from this checkout. [PHAR build instructions](#focused-local-verification)
+
+### v1.3.0
+
+The command writes `snapshot.tar` by default. Verify it with `sha256sum -c snapshot.tar.sha256`. For an optional gzip export, run `php /path/to/securedelegate-1.3.0.phar --gzip` and verify it with `sha256sum -c snapshot.tar.gz.sha256`. [v1.3.0 release notes](https://github.com/MageLens/SecureDelegate/releases/tag/v1.3.0)
+
+Use the v1.3.0 default export for hosted uploads while gzip support rolls out. [Rollout tracker](https://github.com/MageLens/SecureDelegate/issues/9)
 
 ## Prerequisites
 
