@@ -12,21 +12,20 @@ final class SnapshotRestore
         $kit = $arguments[1] === 'restore-kit';
         if (count($arguments) !== ($kit ? 6 : 5)) {
             throw new SnapshotError(snapshotUsagePrefix($arguments[0]) . ($kit
-                ? 'restore-kit /mapping /reviewed/snapshot.tar /reviewed/kit.zip /new/output-dir'
-                : 'restore-snapshot /mapping /reviewed/snapshot.tar /new/output-dir'));
+                ? 'restore-kit /mapping /reviewed/snapshot.tar.gz /reviewed/kit.zip /new/output-dir'
+                : 'restore-snapshot /mapping /reviewed/snapshot.tar.gz /new/output-dir'));
         }
         [, , $mapping, $snapshot] = $arguments;
         $output = snapshotNewPath($arguments[array_key_last($arguments)]);
-        $input = $kit ? $arguments[4] : $snapshot;
         $key = SnapshotNames::key();
         try {
             [$names, $digest] = SnapshotNames::open($mapping, $key);
         } finally {
             sodium_memzero($key);
         }
-        self::checkArchiveFile($snapshot, SnapshotTar::MAX_ARCHIVE_BYTES);
+        self::checkArchiveFile($snapshot, SnapshotTar::MAX_GZIP_BYTES);
         if ($kit) {
-            self::checkArchiveFile($input, SnapshotTar::MAX_BYTES);
+            self::checkArchiveFile($arguments[4], SnapshotTar::MAX_BYTES);
         }
         umask(0077);
         $stage = dirname($output) . '/.magelens-snapshot-' . bin2hex(random_bytes(16));
@@ -34,17 +33,21 @@ final class SnapshotRestore
             throw new SnapshotError('Cannot create private restore staging.');
         }
         try {
-            $copy = $stage . '/input';
-            self::copyArchive($input, $copy, $kit ? SnapshotTar::MAX_BYTES : SnapshotTar::MAX_ARCHIVE_BYTES);
+            $reviewed = $stage . '/snapshot';
+            self::copyArchive($snapshot, $reviewed, SnapshotTar::MAX_GZIP_BYTES, requireGzip: true);
+            if (hash_file('sha256', $reviewed) !== $digest) {
+                throw new SnapshotError('The reviewed snapshot does not match the authenticated recovery mapping.');
+            }
             $result = $stage . '/result';
             if (!mkdir($result, 0700)) {
                 throw new SnapshotError('Cannot create private restore staging.');
             }
             if ($kit) {
-                self::unpackKit($copy, $names, $result, $snapshot, $digest);
+                $copy = $stage . '/kit';
+                self::copyArchive($arguments[4], $copy, SnapshotTar::MAX_BYTES);
+                self::unpackKit($copy, $names, $result, $reviewed, $digest);
             } else {
-                self::verifySnapshotDigest($copy, $digest);
-                self::restoreEntries(self::snapshotEntries($copy), $names, $result, 'composer.lock');
+                self::restoreEntries(SnapshotTar::entries($reviewed, true), $names, $result, 'composer.lock');
             }
             publishSnapshotDirectory($result, $output);
         } finally {
@@ -61,21 +64,27 @@ final class SnapshotRestore
         }
     }
 
-    private static function copyArchive(string $input, string $copy, int $limit): void
+    private static function copyArchive(string $input, string $copy, int $limit, bool $requireGzip = false): void
     {
         $source = fopen($input, 'rb');
-        $target = fopen($copy, 'xb');
+        if ($source === false) {
+            throw new SnapshotError('Cannot open the reviewed archive.');
+        }
+        $target = null;
         try {
-            $size = $source ? (fstat($source)['size'] ?? null) : null;
-            $copied = $source && $target ? stream_copy_to_stream($source, $target, $limit + 1) : false;
+            if ($requireGzip && (fread($source, strlen(SnapshotTar::GZIP_MAGIC)) !== SnapshotTar::GZIP_MAGIC
+                || !rewind($source))) {
+                throw new SnapshotError('The reviewed source snapshot must be a gzip-compressed TAR (.tar.gz).');
+            }
+            $target = fopen($copy, 'xb');
+            $size = fstat($source)['size'] ?? null;
+            $copied = $target ? stream_copy_to_stream($source, $target, $limit + 1) : false;
             if ($copied === false || $copied !== $size || $copied > $limit
                 || (fstat($source)['size'] ?? null) !== $size || !fflush($target)) {
                 throw new SnapshotError('Cannot copy the reviewed archive to private staging within the size limit.');
             }
         } finally {
-            if ($source) {
-                fclose($source);
-            }
+            fclose($source);
             if ($target) {
                 fclose($target);
             }
@@ -111,23 +120,21 @@ final class SnapshotRestore
         return new SnapshotRestoredKit($folder, $manifest, $index);
     }
 
-    private static function verifyKitComposer(ZipArchive $kit, string $snapshot): void
+    private static function verifyKitSnapshot(string $snapshot, ?ZipArchive $kit): void
     {
-        $remaining = ['composer.json' => true, 'composer.lock' => true];
-        foreach (self::snapshotEntries($snapshot) as $entry) {
+        $remaining = $kit === null ? [] : ['composer.json' => true, 'composer.lock' => true];
+        foreach (SnapshotTar::entries($snapshot, true) as $entry) {
             $path = $entry['path'];
-            if ($entry['directory'] || !isset($remaining[$path])) {
-                continue;
-            }
-            if ($entry['bytes'] !== self::readArchiveFile($kit, "src/$path")) {
-                break;
-            }
-            unset($remaining[$path]);
-            if ($remaining === []) {
-                return;
+            if (!$entry['directory'] && isset($remaining[$path])) {
+                if (self::readContents($entry['contents']) !== self::readArchiveFile($kit, "src/$path")) {
+                    break;
+                }
+                unset($remaining[$path]);
             }
         }
-        throw new SnapshotError('The generated kit Composer files differ from the reviewed snapshot.');
+        if ($remaining !== []) {
+            throw new SnapshotError('The generated kit Composer files differ from the reviewed snapshot.');
+        }
     }
 
     private static function readEntry(ZipArchive $zip, array $entry, bool $directory): string
@@ -143,7 +150,7 @@ final class SnapshotRestore
     private static function openZip(string $archive): ZipArchive
     {
         if (!class_exists(ZipArchive::class)) {
-            throw new SnapshotError('Restoring generated ZIP kits and older ZIP snapshots requires PHP zip.');
+            throw new SnapshotError('Restoring generated ZIP kits requires PHP zip.');
         }
         $zip = new ZipArchive();
         if ($zip->open($archive, ZipArchive::RDONLY | ZipArchive::CHECKCONS) !== true) {
@@ -152,47 +159,16 @@ final class SnapshotRestore
         return $zip;
     }
 
-    private static function verifySnapshotDigest(string $snapshot, string $digest): void
-    {
-        if (hash_file('sha256', $snapshot) !== $digest) {
-            throw new SnapshotError('The reviewed snapshot does not match the authenticated recovery mapping.');
-        }
-    }
-
     private static function unpackKit(string $archive, SnapshotNames $names, string $result, string $snapshot, string $digest): void
     {
         $zip = self::openZip($archive);
         try {
             $bundlesComposer = $zip->locateName('src/composer.json') !== false && $zip->locateName('src/composer.lock') !== false;
-            if ($bundlesComposer) {
-                // Authenticate the same private copy whose entries are compared below.
-                $reviewedCopy = dirname($archive) . '/snapshot';
-                self::copyArchive($snapshot, $reviewedCopy, SnapshotTar::MAX_ARCHIVE_BYTES);
-                $snapshot = $reviewedCopy;
-            }
-            self::verifySnapshotDigest($snapshot, $digest);
             $kit = self::readKit($zip, $digest);
-            if ($bundlesComposer) {
-                self::verifyKitComposer($zip, $snapshot);
-                unlink($snapshot);
-            }
+            self::verifyKitSnapshot($snapshot, $bundlesComposer ? $zip : null);
+            unlink($snapshot);
             self::restoreEntries(self::zipEntries($zip), $names, $result, $bundlesComposer ? 'src/composer.lock' : null, $kit);
             $kit->finish($result, $names);
-        } finally {
-            $zip->close();
-        }
-    }
-
-    private static function snapshotEntries(string $archive): Generator
-    {
-        $signature = file_get_contents($archive, false, null, 0, 4);
-        if (!in_array($signature, ["PK\x03\x04", "PK\x05\x06"], true)) {
-            yield from SnapshotTar::entries($archive);
-            return;
-        }
-        $zip = self::openZip($archive);
-        try {
-            yield from self::zipEntries($zip);
         } finally {
             $zip->close();
         }
@@ -218,8 +194,18 @@ final class SnapshotRestore
             if (($type !== 0 && $type !== ($directory ? 0040000 : 0100000)) || ($directory && $entry['size'] !== 0)) {
                 throw new SnapshotError('The reviewed ZIP contains a link, special file or invalid directory.');
             }
-            yield ['path' => $path, 'bytes' => self::readEntry($zip, $entry, $directory), 'mode' => $mode, 'directory' => $directory];
+            yield ['path' => $path, 'contents' => [self::readEntry($zip, $entry, $directory)],
+                'mode' => $mode, 'directory' => $directory];
         }
+    }
+
+    private static function readContents(iterable $chunks): string
+    {
+        $bytes = '';
+        foreach ($chunks as $chunk) {
+            $bytes .= $chunk;
+        }
+        return $bytes;
     }
 
     private static function restoreEntries(iterable $entries, SnapshotNames $names, string $result, ?string $lockPath,
@@ -229,12 +215,13 @@ final class SnapshotRestore
         $outputPaths = new SnapshotPortablePaths();
         $kit?->reservePaths($outputPaths);
         $seen = [];
-        foreach ($entries as ['path' => $originalPath, 'bytes' => $originalBytes, 'mode' => $mode, 'directory' => $directory]) {
+        foreach ($entries as ['path' => $originalPath, 'contents' => $contents, 'mode' => $mode, 'directory' => $directory]) {
             if (isset($seen[$originalPath])) {
                 throw new SnapshotError('The reviewed archive contains a duplicate path.');
             }
             $seen[$originalPath] = true;
             $inputPaths->add($originalPath, $directory);
+            $originalBytes = self::readContents($contents);
             [$path, $bytes] = [$originalPath, $originalBytes];
             if (!$kit?->preserves($path, $directory)) {
                 [$path, $bytes] = !$directory && $path === $lockPath
@@ -253,6 +240,7 @@ final class SnapshotRestore
             if (!$directory && (file_put_contents($target, $bytes) !== strlen($bytes) || !chmod($target, $mode))) {
                 throw new SnapshotError('Cannot write a restored file.');
             }
+            unset($originalBytes, $bytes);
         }
     }
 }

@@ -4,7 +4,7 @@ Copyright (c)  MageLens
 
 # SecureDelegate Magento snapshot exporter
 
-SecureDelegate is a local tool for preparing an installed Magento build for MageLens test generation. Run the PHP PHAR to create an uncompressed `snapshot.tar` with the code and runtime files needed for the selected store view. You can mask selected company, brand or project names in the exported code. The TAR excludes Git metadata and history, Composer `auth.json`, private keys and database dumps. Masking rules, keys and recovery files stay with you. Review `snapshot.tar` locally before sharing it.
+SecureDelegate is a local tool for preparing an installed Magento build for MageLens test generation. Run the PHP PHAR to create a snapshot with the code and runtime files needed for the selected store view. You can mask selected company, brand or project names in the exported code. The snapshot excludes Git metadata and history, Composer `auth.json`, private keys and database dumps. Masking rules, keys and recovery files stay with you. Review the archive locally before sharing it.
 
 Download the PHAR, then run it from the root of your installed Magento build. [SecureDelegate releases](https://github.com/MageLens/SecureDelegate/releases)
 
@@ -12,11 +12,11 @@ Download the PHAR, then run it from the root of your installed Magento build. [S
 php /path/to/securedelegate.phar
 ```
 
-SecureDelegate selects the default active storefront, tests the homepage, a product detail page and a category listing page, then prints the path to `snapshot.tar` for local review. Gitleaks is bundled.
+SecureDelegate selects the default active storefront, tests the homepage, a product detail page and a category listing page, then prints the path to `snapshot.tar` for local review. Gitleaks is bundled. Run `php /path/to/securedelegate.phar --gzip` to produce `snapshot.tar.gz` for local testing and rollout qualification. During the rollout, hosted uploads of unmasked exports use `snapshot.tar`. Keep masked exports local until both hosted upload and generation support gzip. Once both support it, upload the original masked `snapshot.tar.gz` so the generated kit can be restored with its recovery file. [Rollout tracker](https://github.com/MageLens/SecureDelegate/issues/9)
 
 ## Prerequisites
 
-Use Linux and PHP CLI 8.3–8.6 with `curl`, `fileinfo`, `pdo_mysql`, `phar`, `tokenizer`, `zlib` and `proc_open` enabled. Masking and restore also require PHP sodium. PHP zip is required for restoring generated test kits and older ZIP snapshots. The PHAR bundles Gitleaks for Linux x86-64 and ARM64. It extracts the scanner into private staging and deletes it after the run. The automatic export creates a private directory under your home directory or the system temporary directory if home is unavailable or inside Magento. [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
+Use Linux and PHP CLI 8.3–8.6 with `curl`, `fileinfo`, `pdo_mysql`, `phar`, `tokenizer`, `zlib` and `proc_open` enabled. Masking and restore also require PHP sodium. Restoring generated test kits requires PHP zip. The PHAR bundles Gitleaks for Linux x86-64 and ARM64. It extracts the scanner into private staging and deletes it after the run. The automatic export creates a private directory under your home directory or the system temporary directory if home is unavailable or inside Magento. [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
 
 The public download requires no GitHub account, Composer credentials or SecureDelegate source checkout. Keep the PHAR for masking and restore. Set `$phar` to its absolute path for the examples below.
 
@@ -41,7 +41,7 @@ The exporter reconstructs `app/etc/config.php` from literal module flags, routin
 
 SecureDelegate omits known non-runtime documentation and development files with example credentials, the MageRun CLI and its launcher, and verified optional WebP encoders. A restored store that uses WebP conversion needs a system encoder or another configured converter. The exporter materializes the known phpDB documentation link as a regular file. It retains reviewed runtime source byte for byte and validates each harmless finding against the specific file digest, rule and location. Other links and unsupported binary content block the export. [Mage-OS 4 findings and upstream references](https://github.com/MageLens/SecureDelegate/issues/6)
 
-Review `manifest.json` for the file list, hashes, omissions and reviewed findings before sharing `snapshot.tar`. The manifest records the archive's byte size as `tarBytes` and its SHA-256 as `tarSha256`. Verify the archive with `sha256sum -c snapshot.tar.sha256` from the output directory. The TAR carries the store code and probe results. Keep the manifest and checksum files for local review.
+Review `manifest.json` for the file list, hashes, omissions and reviewed findings before sharing the snapshot. The manifest uses `format` (`tar` or `tar.gz`), `archiveBytes` (size of the archive on disk) and `archiveSha256` (SHA-256 of those same bytes). For gzip, the size and digest describe the compressed file. `expandedBytes` is the sum of the sizes of the archived files. Uncompressed exports also include the original `tarBytes` and `tarSha256` fields. From the output directory, run `sha256sum -c snapshot.tar.sha256` or `sha256sum -c snapshot.tar.gz.sha256` for the archive you created. The store code and probe results are in the archive's `magelens-snapshot.json`. Keep the manifest and checksum files for local review.
 
 Unresolved findings block publication and produce a redacted `findings.json` inside a private directory next to the intended output. It lists every location, rule, source line and SHA-256 of the relative path. The report leaves out matched text and source excerpts. If a filename is flagged, use `private-filenames.json` in the same directory to look up its path by SHA-256. Keep that lookup local because it contains the flagged filenames. Review the reported files, replace any credentials with dummy values in the export build and rerun. Secret scanning detects known patterns. Review custom source and assets before transfer.
 
@@ -67,23 +67,30 @@ php "$phar" default /path/to/new-snapshot \
   --preview-names /private/names.json < /private/snapshot.key
 ```
 
-Repeat with `--mask-names /private/names.json /private/snapshot.recovery` to write the TAR and a separate authenticated, encrypted recovery file bound to that TAR's SHA-256. Upload only `snapshot.tar`. Keep the reviewed TAR, recovery file and key for restoring generated tests.
+Repeat with `--mask-names /private/names.json /private/snapshot.recovery`. This always writes `snapshot.tar.gz` and a separate authenticated, encrypted recovery file bound to the SHA-256 of the compressed archive.
+
+```sh
+php "$phar" default /path/to/new-snapshot \
+  --mask-names /private/names.json /private/snapshot.recovery < /private/snapshot.key
+```
+
+Keep the original gzip archive, recovery file and key for restoring generated tests. When hosted gzip uploads are available, share only the reviewed archive. If an earlier masked export produced `snapshot.tar`, export again to create a gzip archive and matching recovery file. The old recovery file authenticates the original TAR bytes.
 
 Matching applies to literal occurrences in filenames and in supported UTF-8 source, layout, configuration, style, fixture and snapshot files. It also checks for residual names visible in common percent, HTML, and JavaScript-style hex escapes. Overlapping names, existing aliases, undeclared case variants, file extension changes and recognized occurrences in unsupported formats stop the export. When the root Composer lockfile has a content hash, masking verifies it against the original manifest before updating it for the masked manifest. The encrypted mapping records the original hash for source restoration. Names assembled at runtime, stored outside the snapshot, hidden in other encodings or rendered into images require local review. Probe results describe the original build. When a store code is masked, the receipt retains reachability and drops the original store's identity evidence. Rehearse the masked build in a disposable Magento environment before upload.
 
 ## Restore locally
 
-Use the reviewed masked TAR, recovery file and original key to restore the exported source, or add the reviewed generated kit ZIP to restore a Cypress or Playwright suite. Each command writes to a new directory for inspection and leaves the input archives intact.
+Both restore commands require the original gzip-compressed TAR snapshot, its recovery file and the original key. To restore a Cypress or Playwright suite, also supply the reviewed generated kit ZIP. Each command writes to a new directory for inspection and leaves the input archives intact.
 
 ```sh
 php "$phar" restore-snapshot /private/snapshot.recovery \
-  /path/to/new-snapshot/snapshot.tar /path/to/restored-source < /private/snapshot.key
+  /path/to/new-snapshot/snapshot.tar.gz /path/to/restored-source < /private/snapshot.key
 
 php "$phar" restore-kit /private/snapshot.recovery \
-  /path/to/new-snapshot/snapshot.tar /path/to/generated-kit.zip /path/to/restored-tests < /private/snapshot.key
+  /path/to/new-snapshot/snapshot.tar.gz /path/to/generated-kit.zip /path/to/restored-tests < /private/snapshot.key
 ```
 
-Use a kit whose generation pipeline records the verified snapshot archive's lowercase SHA-256 as `sourceSnapshotSha256` in `magelens/manifest.json`. Restore also accepts the earlier `delivery/manifest.json` layout. It checks the source digest against the authenticated recovery mapping and validates the kit's ZIP entries and any supplied inventory before publishing local files. Kits missing the source digest must be regenerated by a pipeline that records it.
+Use a kit whose generation pipeline records the lowercase SHA-256 of the original compressed upload as `sourceSnapshotSha256` in `magelens/manifest.json`. Use the digest from `snapshot.tar.gz.sha256`. Restore also accepts the earlier `delivery/manifest.json` layout. It checks the source digest against the authenticated recovery mapping and validates the kit's ZIP entries and any supplied inventory before publishing local files. Kits missing the source digest must be regenerated by a pipeline that records it.
 
 When the input kit supplies an inventory, restore requires every file to be listed except the manifest, the inventory itself and the original verification reports. Restore checks supplied file digests against the input bytes in either layout, including kits without an inventory. If the kit bundles the Composer manifest and lockfile under `src/`, both must match the reviewed snapshot before restore recovers the original lock hash. The restored kit records the same source snapshot digest and a fresh inventory for its local paths and hashes. The original verification reports still describe the masked kit and are preserved byte for byte. Review the restored tests before running them against the unmasked checkout.
 
@@ -97,7 +104,7 @@ MAGELENS_SNAPSHOT_GITLEAKS=/absolute/path/to/gitleaks \
 python3 store-snapshot.test.py -v
 ```
 
-Run the same suite with PHP 8.3, 8.4, 8.5 and 8.6 when qualifying a change to the exporter. To rehearse the exported build, extract the reviewed TAR with `tar -xf snapshot.tar` and supply a local `app/etc/env.php` for disposable services with synthetic fixtures. Run `php bin/magento app:config:import --no-interaction` to synchronize the exported configuration before checking the homepage, product detail page and category listing page.
+Run the same suite with PHP 8.3, 8.4, 8.5 and 8.6 when qualifying a change to the exporter. To rehearse the exported build, extract the reviewed archive with `tar -xf snapshot.tar` or `tar -xzf snapshot.tar.gz` and supply a local `app/etc/env.php` for disposable services with synthetic fixtures. Run `php bin/magento app:config:import --no-interaction` to synchronize the exported configuration before checking the homepage, product detail page and category listing page.
 
 CI runs the additional storefront discovery tests against a disposable MariaDB database and checks the Mage-OS cases with pinned upstream fixture files. For the same tests locally, set `MAGELENS_SNAPSHOT_TEST_MYSQL_HOST` to a disposable server with the `snapshot` test database and `snapshot` test user with password `snapshot-test`. Set `MAGELENS_SNAPSHOT_UPSTREAM_FIXTURE` to an installed Mage-OS 4 build matching issue #6 or a fixture directory with the pinned files fetched by the release workflow.
 
@@ -109,6 +116,8 @@ php -d phar.readonly=0 build-phar.php "$work/securedelegate.phar" "$work/gitleak
 MAGELENS_SNAPSHOT_GITLEAKS="$work/gitleaks/gitleaks-linux-x64" \
   MAGELENS_SNAPSHOT_PHAR="$work/securedelegate.phar" python3 store-snapshot.test.py -v
 ```
+
+The [synthetic gzip fixture](fixtures/gzip/) contains a masked snapshot from the packaged PHAR with a GNU long path, an executable and a store receipt. Verify it from the fixture directory with `sha256sum -c snapshot.tar.gz.sha256`. For a restore smoke test, use `snapshot.recovery` and the public test key produced by `python3 -c 'print("a1" * 32)'`. The executable path and its contents should restore `Acmeline`. The fixture uses a Magento-shaped test tree for archive and handoff checks.
 
 ## Publishing
 

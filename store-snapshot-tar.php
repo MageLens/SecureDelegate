@@ -19,14 +19,41 @@ final class SnapshotTar
     // Each file can use four blocks for its header, padding and GNU long name. Allow a final tar record.
     public const MAX_ARCHIVE_BYTES = PHP_INT_SIZE >= 8
         ? self::MAX_BYTES + self::MAX_ENTRIES * 4 * self::BLOCK + 10_240 : PHP_INT_MAX - 1;
+    // Allow room for zlib's framing and overhead on incompressible data.
+    public const MAX_GZIP_BYTES = PHP_INT_SIZE >= 8
+        ? self::MAX_ARCHIVE_BYTES + 2_400_000 : PHP_INT_MAX - 1;
+    public const GZIP_MAGIC = "\x1f\x8b";
 
-    public static function create(string $archive, string $payload, array $entries): void
+    private string $buffer = '';
+    private int $offset = 0;
+    private int $compressedBytes = 0;
+    private int $tarBytes = 0;
+    private bool $gzipEnded = false;
+
+    /** @param resource $stream */
+    private function __construct(private $stream, private ?InflateContext $inflater)
+    {
+    }
+
+    public static function create(string $archive, string $payload, array $entries, bool $gzip): void
     {
         $target = fopen($archive, 'xb');
         if ($target === false) {
             throw new SnapshotError('Cannot create the snapshot TAR.');
         }
         try {
+            $filter = null;
+            if ($gzip) {
+                if (!defined('ZLIB_ENCODING_GZIP')) {
+                    throw new SnapshotError('Creating a gzip snapshot requires PHP zlib.');
+                }
+                $filter = stream_filter_append($target, 'zlib.deflate', STREAM_FILTER_WRITE, [
+                    'window' => ZLIB_ENCODING_GZIP, 'level' => 6,
+                ]);
+                if ($filter === false) {
+                    throw new SnapshotError('Cannot start gzip compression. Enable PHP zlib.');
+                }
+            }
             foreach ($entries as $id => $entry) {
                 $path = $entry['path'];
                 if (strlen($path) > 100) {
@@ -50,7 +77,7 @@ final class SnapshotTar
                 self::write($target, str_repeat("\0", self::padding($entry['bytes'])));
             }
             self::write($target, str_repeat("\0", 2 * self::BLOCK));
-            if (!fflush($target)) {
+            if (($filter !== null && !stream_filter_remove($filter)) || !fflush($target)) {
                 throw new SnapshotError('Cannot finish the snapshot TAR.');
             }
         } finally {
@@ -85,65 +112,86 @@ final class SnapshotTar
 
     /**
      * Read regular files and directories without extracting any archive paths.
-     * @return Generator<array{path: string, bytes: string, mode: int, directory: bool}>
+     * Consume each entry's contents before advancing the archive iterator.
+     * @return Generator<array{path: string, size: int, contents: Generator<int, string>, mode: int, directory: bool}>
      */
-    public static function entries(string $archive): Generator
+    public static function entries(string $archive, bool $gzip): Generator
     {
         $stream = fopen($archive, 'rb');
         if ($stream === false) {
             throw new SnapshotError('Cannot open the snapshot TAR.');
         }
         try {
-            $longName = null;
-            $count = $total = 0;
-            $end = str_repeat("\0", self::BLOCK);
-            while (($header = self::read($stream, self::BLOCK)) !== $end) {
-                $format = substr($header, 257, 8);
-                if (!in_array($format, [self::USTAR, self::GNU], true)
-                    || self::checksum($header) !== self::octal(substr($header, 148, 8))) {
-                    throw new SnapshotError('The snapshot TAR contains an invalid header.');
-                }
-                $size = self::octal(substr($header, 124, 12));
-                $type = $header[156];
-                $name = self::field(substr($header, 0, 100));
-                if ($type === 'L') {
-                    if ($longName !== null || $name !== self::LONG_NAME || $size < 2 || $size > self::MAX_PATH + 1) {
-                        throw new SnapshotError('The snapshot TAR contains an invalid long path.');
-                    }
-                    $bytes = self::readBody($stream, $size);
-                    $longName = self::field($bytes);
-                    if (strlen($longName) !== $size - 1) {
-                        throw new SnapshotError('The snapshot TAR contains an invalid long path.');
-                    }
-                    continue;
-                }
-                $directory = $type === '5';
-                if ((!in_array($type, ['0', "\0"], true) && !$directory) || ($directory && $size !== 0)) {
-                    throw new SnapshotError('The snapshot TAR contains a link, special file or invalid directory.');
-                }
-                if (++$count > self::MAX_ENTRIES || $size > self::MAX_FILE || ($total += $size) > self::MAX_BYTES) {
-                    throw new SnapshotError('The snapshot TAR exceeds the supported bounds.');
-                }
-                $prefix = $format === self::USTAR ? self::field(substr($header, 345, 155)) : '';
-                $path = $longName ?? ($prefix === '' ? $name : "$prefix/$name");
-                $longName = null;
-                if ($directory && str_ends_with($path, '/')) {
-                    $path = substr($path, 0, -1);
-                }
-                yield ['path' => $path, 'bytes' => self::readBody($stream, $size),
-                    'mode' => self::octal(substr($header, 100, 8)), 'directory' => $directory];
+            $limit = $gzip ? self::MAX_GZIP_BYTES : self::MAX_ARCHIVE_BYTES;
+            if (($size = fstat($stream)['size'] ?? null) === null || $size > $limit) {
+                throw new SnapshotError('The snapshot archive exceeds the supported bounds.');
             }
-            if ($count === 0 || $longName !== null || self::read($stream, self::BLOCK) !== $end) {
-                throw new SnapshotError('The snapshot TAR is empty or has an invalid end marker.');
+            if ($gzip && !function_exists('inflate_init')) {
+                throw new SnapshotError('Reading a gzip snapshot requires PHP zlib.');
             }
-            while (!feof($stream)) {
-                $padding = fread($stream, 8192);
-                if ($padding === false || strspn($padding, "\0") !== strlen($padding)) {
-                    throw new SnapshotError('The snapshot TAR has invalid trailing data.');
-                }
+            $inflater = $gzip ? inflate_init(ZLIB_ENCODING_GZIP) : null;
+            if ($inflater === false) {
+                throw new SnapshotError('Cannot start gzip decompression.');
             }
+            yield from (new self($stream, $inflater))->readEntries();
         } finally {
             fclose($stream);
+        }
+    }
+
+    private function readEntries(): Generator
+    {
+        $longName = null;
+        $count = $total = 0;
+        $end = str_repeat("\0", self::BLOCK);
+        while (($header = $this->read(self::BLOCK)) !== $end) {
+            $format = substr($header, 257, 8);
+            if (!in_array($format, [self::USTAR, self::GNU], true)
+                || self::checksum($header) !== self::octal(substr($header, 148, 8))) {
+                throw new SnapshotError('The snapshot TAR contains an invalid header.');
+            }
+            $size = self::octal(substr($header, 124, 12));
+            $type = $header[156];
+            $name = self::field(substr($header, 0, 100));
+            if ($type === 'L') {
+                if ($longName !== null || $name !== self::LONG_NAME || $size < 2 || $size > self::MAX_PATH + 1) {
+                    throw new SnapshotError('The snapshot TAR contains an invalid long path.');
+                }
+                $bytes = $this->readBody($size);
+                $longName = self::field($bytes);
+                if (strlen($longName) !== $size - 1) {
+                    throw new SnapshotError('The snapshot TAR contains an invalid long path.');
+                }
+                continue;
+            }
+            $directory = $type === '5';
+            if ((!in_array($type, ['0', "\0"], true) && !$directory) || ($directory && $size !== 0)) {
+                throw new SnapshotError('The snapshot TAR contains a link, special file or invalid directory.');
+            }
+            if (++$count > self::MAX_ENTRIES || $size > self::MAX_FILE || ($total += $size) > self::MAX_BYTES) {
+                throw new SnapshotError('The snapshot TAR exceeds the supported bounds.');
+            }
+            $prefix = $format === self::USTAR ? self::field(substr($header, 345, 155)) : '';
+            $path = $longName ?? ($prefix === '' ? $name : "$prefix/$name");
+            $longName = null;
+            if ($directory && str_ends_with($path, '/')) {
+                $path = substr($path, 0, -1);
+            }
+            $contents = $this->bodyChunks($size);
+            yield ['path' => $path, 'size' => $size, 'contents' => $contents,
+                'mode' => self::octal(substr($header, 100, 8)), 'directory' => $directory];
+            // A reader may skip file contents. Still consume the body and validate its padding.
+            while ($contents->valid()) {
+                $contents->next();
+            }
+        }
+        if ($count === 0 || $longName !== null || $this->read(self::BLOCK) !== $end) {
+            throw new SnapshotError('The snapshot TAR is empty or has an invalid end marker.');
+        }
+        while (($padding = $this->read(8192, false)) !== '') {
+            if (strspn($padding, "\0") !== strlen($padding)) {
+                throw new SnapshotError('The snapshot TAR has invalid trailing data.');
+            }
         }
     }
 
@@ -165,21 +213,85 @@ final class SnapshotTar
         return substr($bytes, 0, strcspn($bytes, "\0"));
     }
 
-    private static function readBody($stream, int $size): string
+    private function readBody(int $size): string
     {
-        $bytes = self::read($stream, $size);
+        $bytes = $this->read($size);
+        $this->readPadding($size);
+        return $bytes;
+    }
+
+    private function bodyChunks(int $size): Generator
+    {
+        for ($remaining = $size; $remaining > 0; $remaining -= $length) {
+            $length = min($remaining, 64 * 1024);
+            yield $this->read($length);
+        }
+        $this->readPadding($size);
+    }
+
+    private function readPadding(int $size): void
+    {
         $padding = self::padding($size);
-        if (self::read($stream, $padding) !== str_repeat("\0", $padding)) {
+        if ($this->read($padding) !== str_repeat("\0", $padding)) {
             throw new SnapshotError('The snapshot TAR contains invalid entry padding.');
+        }
+    }
+
+    private function read(int $size, bool $exact = true): string
+    {
+        if ($size === 0) {
+            return '';
+        }
+        if ($this->inflater === null) {
+            $bytes = stream_get_contents($this->stream, $size);
+        } else {
+            // Assemble the requested bytes while keeping at most one inflate chunk in the buffer.
+            $bytes = '';
+            $remaining = $size;
+            while ($remaining > 0) {
+                if ($this->offset === strlen($this->buffer)) {
+                    if ($this->gzipEnded) {
+                        break;
+                    }
+                    $this->buffer = '';
+                    $this->offset = 0;
+                    $this->buffer = $this->inflateChunk();
+                }
+                $length = min($remaining, strlen($this->buffer) - $this->offset);
+                $bytes .= substr($this->buffer, $this->offset, $length);
+                $this->offset += $length;
+                $remaining -= $length;
+            }
+        }
+        if ($bytes === false || ($exact && strlen($bytes) !== $size)) {
+            throw new SnapshotError('The snapshot TAR is truncated.');
         }
         return $bytes;
     }
 
-    private static function read($stream, int $size): string
+    private function inflateChunk(): string
     {
-        $bytes = $size === 0 ? '' : stream_get_contents($stream, $size);
-        if ($bytes === false || strlen($bytes) !== $size) {
-            throw new SnapshotError('The snapshot TAR is truncated.');
+        // Bound each inflate call even when the input consists of highly compressible data.
+        $chunk = fread($this->stream, 4096);
+        if ($chunk === false || $chunk === '') {
+            throw new SnapshotError('The snapshot gzip stream is truncated.');
+        }
+        $this->compressedBytes += strlen($chunk);
+        $bytes = inflate_add($this->inflater, $chunk, ZLIB_NO_FLUSH);
+        if ($bytes === false) {
+            throw new SnapshotError('The snapshot gzip stream is corrupt.');
+        }
+        $this->tarBytes += strlen($bytes);
+        if ($this->tarBytes > self::MAX_ARCHIVE_BYTES) {
+            throw new SnapshotError('The decompressed snapshot TAR exceeds the supported bounds.');
+        }
+        // zlib verifies the gzip CRC and length before reporting the end of the member.
+        if (inflate_get_status($this->inflater) === ZLIB_STREAM_END) {
+            if (inflate_get_read_len($this->inflater) !== $this->compressedBytes
+                || fread($this->stream, 1) !== '' || !feof($this->stream)) {
+                throw new SnapshotError('The snapshot gzip stream has trailing data.');
+            }
+            $this->gzipEnded = true;
         }
         return $bytes;
     }
