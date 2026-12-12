@@ -26,7 +26,7 @@ foreach ([...$binaries, 'LICENSE'] as $file) {
 $archive = new Phar($output);
 $archive->startBuffering();
 foreach (['store-snapshot.php', 'store-snapshot-config.php', 'store-snapshot-catalog.php', 'store-snapshot-mageos.php',
-    'store-snapshot-names.php', 'store-snapshot-restore.php'] as $file) {
+    'store-snapshot-names.php', 'store-snapshot-restore.php', 'store-snapshot-tar.php'] as $file) {
     $archive->addFile(__DIR__ . '/' . $file, $file);
 }
 foreach ($binaries as $file) {
