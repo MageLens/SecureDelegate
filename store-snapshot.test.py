@@ -1516,21 +1516,47 @@ echo Acmeline\Badge\Block\Acmeline::html();
                           ('implicit-nullable', '$args', 'blocker'),
                                ('implicit-nullable', '$manager', 'blocker')])
 
+    @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
+    def test_php_compatibility_reports_each_minor_and_blocks_pipe_for_the_default_target(self):
+        path = self.put('app/code/Merchant/Addon/Pipe.php', '<?php function format($value) { return $value |> trim(...); }')
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': ''})
+        report = self.php_report(result, blocked=True)
+        versions = report['source']['versions']
+        self.assertEqual({minor: row['status'] for minor, row in versions.items()},
+                         {'8.3': 'failed', '8.4': 'failed', '8.5': 'passed', '8.6': 'passed'})
+        for minor, row in versions.items():
+            self.assertTrue(row['lintPhp'].startswith(minor + '.'))
+            self.assertEqual(row['linted'], 1)
+        self.assertTrue(any(f['path'] == str(path.relative_to(self.root)) and f['rule'] == 'php-syntax'
+                            and f['line'] == 1 for f in report['findings']))
+
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.5.13'})
+        report = self.php_report(result, blocked=False)
+        self.assertEqual(report['source']['versions']['8.4']['status'], 'failed')
+        self.assertEqual(report['source']['versions']['8.5']['status'], 'passed')
+        self.assertTrue((self.output / 'snapshot.tar.gz.sha256').is_file())
+
     def test_php_compatibility_classifies_compile_warnings_and_deprecations(self):
         module = 'app/code/Merchant/Addon'
-        self.put(f'{module}/Advisory.php', '<?php function render($name) { return "${name}"; }')
-        result = self.run_export()
-        report = self.php_report(result, blocked=False)
-        self.assertEqual([(f['rule'], f['severity']) for f in report['findings']],
-                         [('php-compile-advisory', 'warning')])
-        shutil.rmtree(self.output)
+        self.put(f'{module}/Interpolation.php', '<?php function render($name) { return "${name}"; }')
         self.put(f'{module}/Order.php', '<?php function ordered(?array $args = null, string $template) {}')
         self.put(f'{module}/Switch.php', '<?php foreach ([] as $x) { switch ($x) { default: continue; } }')
         result = self.run_export()
         report = self.php_report(result, blocked=True)
         self.assertEqual({(f['rule'], f['severity']) for f in report['findings']},
-                         {('php-compile-advisory', 'warning'), ('magento-compile-warning', 'blocker'),
+                         {('deprecated-string-interpolation', 'blocker'), ('magento-compile-warning', 'blocker'),
                           ('optional-before-required', 'blocker')})
+        interpolation = next(f for f in report['findings'] if f['rule'] == 'deprecated-string-interpolation')
+        self.assertIn('{$name}', interpolation['correction'])
+        if PHAR:
+            self.assertEqual(interpolation['phpVersions'], ['8.3', '8.4', '8.5', '8.6'])
+
+    def test_php_compatibility_detects_fully_qualified_null_default(self):
+        self.put('app/code/Merchant/Addon/Resolver.php', r'<?php function resolve(array $args = (\NuLl)) {}')
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28'})
+        report = self.php_report(result, blocked=True)
+        self.assertTrue(any(f['rule'] == 'implicit-nullable' and f.get('parameter') == '$args'
+                            for f in report['findings']))
 
     def test_php_compatibility_blocks_staged_files_and_never_executes_them(self):
         module = 'app/code/Acmeline/Addon'
@@ -1609,16 +1635,28 @@ $second = fn (array $context = null) => $context;
         path = self.root / 'composer.json'
         manifest = json.loads(path.read_text())
         manifest['require'] = {'php': '~8.4.0', 'ext-intl': '^8.4', 'ext-json': '*',
-                               'ext-curl': '^99.0', 'ext-unknown': '*', 'composer-runtime-api': '^2.2'}
+                               'ext-curl': '^99.0', 'ext-mongodb': '*', 'composer-runtime-api': '^2.2'}
         path.write_text(json.dumps(manifest))
         report = self.php_report(self.run_export(environment={
             'MAGELENS_SNAPSHOT_TARGET_PHP': '', 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
         }), blocked=True)
-        self.assertEqual(report['platform']['checked'], 5)
-        self.assertEqual(report['platform']['unverified'], 1)
+        self.assertEqual(report['platform']['checked'], 6)
+        self.assertEqual(report['platform']['unverified'], 0)
         self.assertEqual(report['platform']['profile']['architecture'], 'linux/amd64')
         self.assertEqual({(f['platform'], f['severity']) for f in report['findings']},
-                         {('ext-curl', 'blocker'), ('ext-unknown', 'unverified')})
+                         {('ext-curl', 'blocker'), ('ext-mongodb', 'blocker')})
+
+    def test_php_compatibility_blocks_missing_extension_without_other_failures(self):
+        path = self.root / 'composer.json'
+        manifest = json.loads(path.read_text())
+        manifest['require'] = {'ext-mongodb': '*'}
+        path.write_text(json.dumps(manifest))
+        report = self.php_report(self.run_export(environment={
+            'MAGELENS_SNAPSHOT_TARGET_PHP': '', 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
+        }), blocked=True)
+        finding, = report['findings']
+        self.assertEqual((finding['platform'], finding['severity'], finding['available']),
+                         ('ext-mongodb', 'blocker', False))
 
     def test_php_compatibility_checks_root_and_locked_production_platform(self):
         root_path = self.root / 'composer.json'
