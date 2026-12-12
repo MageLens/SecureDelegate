@@ -972,20 +972,30 @@ function snapshotAutomaticOutput(string $root): string
     return rtrim($parent, '/') . '/securedelegate-' . bin2hex(random_bytes(6));
 }
 
-function snapshotBundledScanner(string $stage): string
+function snapshotLinuxArchitecture(): ?string
 {
-    $architecture = match (php_uname('m')) {
+    return PHP_OS_FAMILY === 'Linux' ? match (php_uname('m')) {
         'x86_64' => 'x64',
         'aarch64' => 'arm64',
         default => null,
-    };
-    if (PHP_OS_FAMILY !== 'Linux' || $architecture === null) {
+    } : null;
+}
+
+function snapshotExtractBundledExecutable(string $entry, string $output, string $name): void
+{
+    if (!copy($entry, $output) || !chmod($output, 0700)) {
+        throw new SnapshotError("Cannot unpack bundled $name into private staging.");
+    }
+}
+
+function snapshotBundledScanner(string $stage): string
+{
+    $architecture = snapshotLinuxArchitecture();
+    if ($architecture === null) {
         throw new SnapshotError('Bundled Gitleaks supports Linux x86-64 and ARM64. Supply an absolute Gitleaks path on this platform.');
     }
     $scanner = $stage . '/gitleaks';
-    if (!copy(__DIR__ . '/gitleaks/gitleaks-linux-' . $architecture, $scanner) || !chmod($scanner, 0700)) {
-        throw new SnapshotError('Cannot unpack bundled Gitleaks into private staging.');
-    }
+    snapshotExtractBundledExecutable(__DIR__ . '/gitleaks/gitleaks-linux-' . $architecture, $scanner, 'Gitleaks');
     return $scanner;
 }
 

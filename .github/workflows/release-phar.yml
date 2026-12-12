@@ -12,7 +12,36 @@ defaults:
     shell: bash
 
 jobs:
+  build-linters:
+    strategy:
+      matrix:
+        php: ['8.3', '8.4', '8.5', '8.6']
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build a static PHP linter
+        env:
+          PHP_MINOR: ${{ matrix.php }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/php-linters"
+          docker run --rm -v "$PWD:/source:ro" -v "$RUNNER_TEMP/php-linters:/bundle" \
+            alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 \
+            sh -ec 'apk add --no-cache bash binutils build-base bison curl linux-headers re2c xz
+                    bash /source/build-php-linter.sh "$1" /bundle' build "$PHP_MINOR"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: php-linter-${{ matrix.runner }}-${{ matrix.php }}
+          path: ${{ runner.temp }}/php-linters/
+          if-no-files-found: error
+
   build:
+    needs: build-linters
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -74,11 +103,16 @@ jobs:
             https://codeload.github.com/rosell-dk/webp-convert/tar.gz/bce87de61cff098e899a91960f9fdb08e8867194 |
             tar -xz -C "$fixture/vendor/rosell-dk/webp-convert" --strip-components=1 \
               --wildcards '*/src/Convert/Converters/Binaries/cwebp-*'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: php-linter-*
+          path: ${{ runner.temp }}/php-linters
+          merge-multiple: true
       - name: Build and smoke-test the PHAR
         env:
           PHAR: ${{ steps.version.outputs.phar }}
         run: |
-          php -d phar.readonly=0 build-phar.php "$PHAR" "$RUNNER_TEMP/gitleaks-bundle"
+          php -d phar.readonly=0 build-phar.php "$PHAR" "$RUNNER_TEMP/gitleaks-bundle" "$RUNNER_TEMP/php-linters"
           MAGELENS_SNAPSHOT_GITLEAKS="$RUNNER_TEMP/gitleaks-bundle/gitleaks-linux-x64" \
             MAGELENS_SNAPSHOT_TEST_MYSQL_HOST=127.0.0.1 \
             MAGELENS_SNAPSHOT_UPSTREAM_FIXTURE="$RUNNER_TEMP/mageos-fixture" \

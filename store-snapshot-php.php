@@ -10,6 +10,7 @@ use Composer\Semver\VersionParser;
 
 final class SnapshotPhpCompatibility
 {
+    private const MINORS = ['8.3', '8.4', '8.5', '8.6'];
     private const VERSION = '/\A[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}(?:[-+.]?[A-Za-z0-9]+(?:[.+-][A-Za-z0-9]+)*)?\z/D';
     private const NULLABLE_FIX = 'Add an explicit nullable type such as ?T or T|null. '
         . 'If a required parameter follows, remove the default to preserve argument order, '
@@ -18,7 +19,7 @@ final class SnapshotPhpCompatibility
         . 'or move required parameters first and update callers. Preserve explicit nullable types where needed.';
 
     private string $lintBinary;
-    private string $lintVersion;
+    private array $linters;
     private ?string $target;
     private ?array $profile = null;
     private array $platform;
@@ -40,24 +41,64 @@ final class SnapshotPhpCompatibility
         if ($this->target !== null && !preg_match(self::VERSION, $this->target)) {
             throw new SnapshotError('Set MAGELENS_SNAPSHOT_TARGET_PHP to the exact MageLens PHP version or unknown.');
         }
-        $this->lintBinary = PHP_BINARY;
-        $this->lintVersion = PHP_VERSION;
-        $lint = getenv('MAGELENS_SNAPSHOT_LINT_PHP');
-        if ($lint !== false && $lint !== '') {
-            $binary = realpath($lint);
-            if (!str_starts_with($lint, '/') || !$binary || !is_file($binary) || !is_executable($binary)
-                || StoreSnapshot::inside($binary, $magentoRoot) || StoreSnapshot::inside($lint, $magentoRoot)) {
+        $this->linters = $this->loadLinters($magentoRoot);
+        $this->platform = [...$platform, ...self::targetExtensions(), 'php' => $this->target];
+    }
+
+    private static function minor(string $version): string
+    {
+        return implode('.', array_slice(explode('.', $version), 0, 2));
+    }
+
+    private function loadLinters(string $magentoRoot): array
+    {
+        $linters = [self::minor(PHP_VERSION) => [PHP_BINARY, PHP_VERSION]];
+        $architecture = snapshotLinuxArchitecture();
+        $packaged = str_starts_with(__DIR__, 'phar://');
+        if ($packaged && $architecture !== null) {
+            foreach (self::MINORS as $minor) {
+                $name = "php-$minor-linux-$architecture";
+                $entry = __DIR__ . '/php-linters/' . $name;
+                if (!is_file($entry)) {
+                    throw new SnapshotError("The SecureDelegate PHAR is missing its PHP $minor linter. Rebuild or replace it.");
+                }
+                $binary = dirname($this->payload) . '/' . $name;
+                snapshotExtractBundledExecutable($entry, $binary, "PHP $minor linter");
+                $linters[$minor] = [$binary, $this->probeLinter($binary, $minor)];
+            }
+        } elseif (!$packaged) {
+            foreach (self::MINORS as $minor) {
+                $binary = "/usr/bin/php$minor";
+                $resolved = realpath($binary);
+                if (!isset($linters[$minor]) && $resolved && is_file($resolved) && is_executable($resolved)
+                    && !StoreSnapshot::inside($resolved, $magentoRoot)) {
+                    $linters[$minor] = [$resolved, $this->probeLinter($resolved, $minor)];
+                }
+            }
+        }
+        $override = getenv('MAGELENS_SNAPSHOT_LINT_PHP');
+        if ($override !== false && $override !== '') {
+            $binary = realpath($override);
+            if (!str_starts_with($override, '/') || !$binary || !is_file($binary) || !is_executable($binary)
+                || StoreSnapshot::inside($binary, $magentoRoot) || StoreSnapshot::inside($override, $magentoRoot)) {
                 throw new SnapshotError('Set MAGELENS_SNAPSHOT_LINT_PHP to a trusted absolute PHP CLI path outside Magento.');
             }
-            $this->lintBinary = $binary;
-            [$status, $version, $errors] = $this->run(['-r', 'echo PHP_SAPI === "cli" ? PHP_VERSION : "";']);
-            if ($status !== 0 || $errors !== '' || !preg_match(self::VERSION, $version)
-                || version_compare($version, '8.3.0', '<')) {
-                throw new SnapshotError('MAGELENS_SNAPSHOT_LINT_PHP must run PHP CLI 8.3 or later.');
-            }
-            $this->lintVersion = $version;
+            $version = $this->probeLinter($binary);
+            $linters[self::minor($version)] = [$binary, $version];
         }
-        $this->platform = [...$platform, ...self::targetExtensions(), 'php' => $this->target];
+        return $linters;
+    }
+
+    private function probeLinter(string $binary, ?string $minor = null): string
+    {
+        [$status, $version, $errors] = $this->run($binary, ['-r', 'echo PHP_SAPI === "cli" ? PHP_VERSION : "";']);
+        if ($status !== 0 || $errors !== '' || !preg_match(self::VERSION, $version)
+            || version_compare($version, '8.3.0', '<') || ($minor !== null && self::minor($version) !== $minor)) {
+            throw new SnapshotError($minor === null
+                ? 'MAGELENS_SNAPSHOT_LINT_PHP must run PHP CLI 8.3 or later.'
+                : "Cannot run the PHP $minor linter. Check that the CLI is executable on this system.");
+        }
+        return $version;
     }
 
     private static function targetExtensions(): array
@@ -82,7 +123,7 @@ final class SnapshotPhpCompatibility
         return $result;
     }
 
-    private function run(array $arguments): array
+    private function run(string $binary, array $arguments): array
     {
         $stdout = tmpfile();
         $stderr = tmpfile();
@@ -91,7 +132,7 @@ final class SnapshotPhpCompatibility
         }
         try {
             // A clean CLI configuration avoids local startup hooks and duplicate log output.
-            $process = @proc_open([$this->lintBinary, '-n', '-d', 'error_reporting=-1', '-d', 'display_errors=stderr',
+            $process = @proc_open([$binary, '-n', '-d', 'error_reporting=-1', '-d', 'display_errors=stderr',
                 '-d', 'log_errors=0', '-d', 'short_open_tag=' . (int) (bool) ini_get('short_open_tag'), ...$arguments],
                 [0 => ['file', '/dev/null', 'r'], 1 => $stdout, 2 => $stderr], $pipes, $this->payload);
             $status = is_resource($process) ? proc_close($process) : -1;
@@ -116,55 +157,101 @@ final class SnapshotPhpCompatibility
 
     public function report(array $root, array $lock, array $packages): array
     {
-        $nativeNullable = version_compare($this->lintVersion, '8.4.0-dev', '>=');
-        $checkNullable = $this->target === null || version_compare($this->target, '8.4.0-dev', '>=');
-        $staticNullable = $checkNullable && !$nativeNullable;
+        $targetMinor = $this->target === null ? null : self::minor($this->target);
+        $minors = self::MINORS;
+        if ($targetMinor !== null && !in_array($targetMinor, $minors, true)) {
+            $minors[] = $targetMinor;
+        }
         $files = [];
         foreach ($this->entries as $id => $entry) {
             if (str_starts_with($entry['path'], 'app/code/') && preg_match('/\.(?:php|phtml)\z/iD', $entry['path'])) {
                 $files[] = (string) $id;
             }
         }
-        foreach (array_chunk($files, 128) as $batch) {
-            $this->lint($batch, $checkNullable, $staticNullable);
+
+        $versions = $findings = [];
+        $static = null;
+        foreach ($minors as $minor) {
+            $this->findings = [];
+            $this->linted = 0;
+            $linter = $this->linters[$minor] ?? null;
+            $coverage = $linter === null ? 'unavailable' : 'native';
+            $selected = $targetMinor === null || $targetMinor === $minor;
+            if ($linter !== null) {
+                $this->lintBinary = $linter[0];
+                foreach (array_chunk($files, 128) as $batch) {
+                    $this->lint($batch);
+                }
+            } elseif (version_compare($minor, '8.4', '>=')) {
+                if ($static === null) {
+                    foreach ($files as $id) {
+                        $this->staticNullable((int) $id);
+                    }
+                    $static = $this->findings;
+                } else {
+                    $this->findings = $static;
+                }
+                $coverage = 'static-nullability';
+            }
+
+            $incomplete = in_array('php-lint-incomplete', array_column($this->findings, 'rule'), true);
+            $status = match (true) {
+                $incomplete => 'unverified',
+                $this->findings !== [] => 'failed',
+                $linter !== null => 'passed',
+                default => 'unverified',
+            };
+            $versions[$minor] = [
+                'lintPhp' => $linter[1] ?? null,
+                'coverage' => $coverage,
+                'linted' => $this->linted,
+                'status' => $status,
+            ];
+            if ($linter === null && $targetMinor === $minor && $files !== []) {
+                $this->finding(null, 0, 'target-lint-unavailable',
+                    "Use the bundled PHAR or set MAGELENS_SNAPSHOT_LINT_PHP to a trusted local PHP $minor executable and rerun.");
+            }
+            foreach ($this->findings as $finding) {
+                $key = serialize($finding);
+                $findings[$key] ??= $finding + ['severity' => 'warning', 'phpVersions' => []];
+                $findings[$key]['phpVersions'][] = $minor;
+                if ($selected || $finding['rule'] === 'php-lint-incomplete') {
+                    $findings[$key]['severity'] = 'blocker';
+                }
+            }
         }
 
-        $platformChecked = (new SnapshotPhpPlatform($this->platform))->check($root, $lock, $packages);
+        $platformChecked = (new SnapshotPhpPlatform($this->platform, $this->profile !== null))->check($root, $lock, $packages);
         $unverified = [];
-        if ($this->target === null) {
+        if ($targetMinor === null) {
             $unverified[] = 'Set MAGELENS_SNAPSHOT_TARGET_PHP to the MageLens generation runtime version and rerun.';
-        }
-        if ($this->target !== $this->lintVersion) {
-            $unverified[] = 'Target compile coverage requires its PHP version. Run the exporter with that CLI '
-                . 'or set MAGELENS_SNAPSHOT_LINT_PHP to its trusted local executable and rerun.';
-        }
-        if ($this->linted !== count($files)) {
-            $unverified[] = 'Lint did not finish for every staged PHP file. Check the CLI and rerun.';
+        } elseif (($versions[$targetMinor]['lintPhp'] ?? null) !== $this->target) {
+            $unverified[] = 'Exact target compile coverage requires its PHP patch version. Set MAGELENS_SNAPSHOT_LINT_PHP '
+                . 'to its trusted local executable and rerun.';
         }
         return [
             'exporterPhp' => PHP_VERSION,
-            'lintPhp' => $this->lintVersion,
             'targetPhp' => $this->target,
             'targetPhpSource' => $this->profile['release'] ?? ($this->target === null ? null : 'MAGELENS_SNAPSHOT_TARGET_PHP'),
             'source' => [
                 'files' => count($files),
-                'linted' => $this->linted,
-                'implicitNullable' => $checkNullable ? ($nativeNullable ? 'native' : 'static') : 'outside-target-rule',
+                'versions' => $versions,
                 'unverified' => $unverified,
             ],
             'platform' => [
                 'profile' => $this->profile,
+                'completeExtensionInventory' => $this->profile !== null,
                 'checked' => $platformChecked['checked'],
                 'unverified' => $platformChecked['unverified'],
             ],
-            'findings' => [...$this->findings, ...$platformChecked['findings']],
+            'findings' => [...array_values($findings), ...$platformChecked['findings']],
         ];
     }
 
-    private function lint(array $batch, bool $checkNullable, bool $staticNullable): void
+    private function lint(array $batch): void
     {
         // Private numeric paths prevent the child command and its output from exposing source filenames.
-        [$status, $stdout, $stderr, $truncated] = $this->run(['-l', ...$batch]);
+        [$status, $stdout, $stderr, $truncated] = $this->run($this->lintBinary, ['-l', ...$batch]);
         $pending = array_fill_keys($batch, true);
         $completed = [];
         $failures = [];
@@ -182,7 +269,7 @@ final class SnapshotPhpCompatibility
                 if ($fatal) {
                     $failures[$id] = true;
                 }
-                $this->diagnostic((int) $id, (int) $number, $level, $diagnostic, $checkNullable);
+                $this->diagnostic((int) $id, (int) $number, $level, $diagnostic);
                 continue;
             }
             if (trim($line) !== '') {
@@ -192,43 +279,40 @@ final class SnapshotPhpCompatibility
         $this->linted += count($completed);
         foreach ($completed as $id => $clean) {
             if (!$clean && !isset($failures[$id])) {
-                $this->finding($id, 0, 'php-compile-error', 'blocker', 'Lint this file locally and fix the compile error.');
+                $this->finding($id, 0, 'php-compile-error', 'Lint this file locally and fix the compile error.');
                 $failures[$id] = true;
-            }
-            if ($clean && $staticNullable) {
-                $this->staticNullable($id);
             }
         }
         $remaining = array_keys(array_diff_key($pending, $completed));
         // Some CLI builds stop at an error. Re-run only the files for which no result was emitted.
         if ($remaining !== [] && $completed !== [] && $failures !== []) {
-            $this->lint($remaining, $checkNullable, $staticNullable);
+            $this->lint($remaining);
             $remaining = [];
         }
         if ($remaining !== [] || $truncated || $unattributed || ($status !== 0) !== ($failures !== [])) {
-            $this->finding(null, 0, 'php-lint-incomplete', 'blocker',
+            $this->finding(null, 0, 'php-lint-incomplete',
                 'Check the local PHP CLI and run the export again. Lint did not return a complete result.');
         }
     }
 
-    private function diagnostic(int $id, int $line, string $level, string $message, bool $checkNullable): void
+    private function diagnostic(int $id, int $line, string $level, string $message): void
     {
         if (preg_match('/Implicitly marking parameter (\S+) as nullable is deprecated/', $message, $parameter)) {
-            $this->finding($id, $line, 'implicit-nullable', $checkNullable ? 'blocker' : 'warning',
+            $this->finding($id, $line, 'implicit-nullable',
                 self::NULLABLE_FIX, $parameter[1]);
         } elseif (preg_match('/Optional parameter (\S+) declared before required parameter/', $message, $parameter)) {
-            $this->finding($id, $line, 'optional-before-required', 'blocker', self::ORDER_FIX, $parameter[1]);
+            $this->finding($id, $line, 'optional-before-required', self::ORDER_FIX, $parameter[1]);
         } elseif ($level === 'Parse error' || $level === 'Fatal error') {
-            $this->finding($id, $line, $level === 'Parse error' ? 'php-syntax' : 'php-compile-error', 'blocker',
+            $this->finding($id, $line, $level === 'Parse error' ? 'php-syntax' : 'php-compile-error',
                 'Run php -l on this file with the MageLens PHP version and fix the error at the reported line.');
-        } elseif ($level === 'Warning' && (str_contains($message, 'targeting switch is equivalent to')
-            || str_contains($message, 'must have public visibility')
-            || str_contains($message, 'Private methods cannot be final'))) {
-            $this->finding($id, $line, 'magento-compile-warning', 'blocker',
-                'Run php -d error_reporting=-1 -l on this file and correct the compile-time warning.');
+        } elseif (str_contains($message, 'in strings is deprecated') && str_starts_with($message, 'Using ${')) {
+            $this->finding($id, $line, 'deprecated-string-interpolation',
+                'Use {$name} for simple variable interpolation. For dynamic names, use {${expression}}.');
         } else {
-            $this->finding($id, $line, 'php-compile-advisory', 'warning',
-                'Run php -d error_reporting=-1 -l on this file to inspect the diagnostic locally.');
+            // Magento converts source warnings, notices and deprecations under E_ALL into exceptions.
+            $rule = $level === 'Deprecated' ? 'magento-compile-deprecation' : 'magento-compile-warning';
+            $this->finding($id, $line, $rule,
+                'Run php -d error_reporting=-1 -l on this file with the reported PHP version and fix the diagnostic.');
         }
     }
 
@@ -236,7 +320,7 @@ final class SnapshotPhpCompatibility
     {
         $bytes = file_get_contents($this->payload . '/' . $id);
         if ($bytes === false) {
-            $this->finding($id, 0, 'php-lint-incomplete', 'blocker', 'Check the staged file and rerun the export.');
+            $this->finding($id, 0, 'php-lint-incomplete', 'Check the staged file and rerun the export.');
             return;
         }
         if (stripos($bytes, 'null') === false) {
@@ -274,11 +358,11 @@ final class SnapshotPhpCompatibility
             $token = $tokens[$i];
             $text = $token->text;
             if ($depth === 0 && ($text === ',' || $text === ')')) {
-                // Parentheses around a null default are equivalent to a bare null.
-                if ($parameter !== null && strcasecmp(trim($default, '()'), 'null') === 0) {
+                // PHP treats parenthesized and fully qualified null defaults as null.
+                if ($parameter !== null && in_array(strtolower(trim($default, '()')), ['null', '\\null'], true)) {
                     $type = preg_replace('/(?:&|\.\.\.)\z/', '', $type);
                     if ($type !== '' && !preg_match('/\?|(?:\A|\|)(?:null|mixed)(?:\||\z)/iD', $type)) {
-                        $this->finding($id, $parameter->line, 'implicit-nullable', 'blocker', self::NULLABLE_FIX, $parameter->text);
+                        $this->finding($id, $parameter->line, 'implicit-nullable', self::NULLABLE_FIX, $parameter->text);
                     }
                 }
                 if ($text === ')') {
@@ -311,9 +395,9 @@ final class SnapshotPhpCompatibility
         }
     }
 
-    private function finding(?int $id, int $line, string $rule, string $severity, string $correction, ?string $parameter = null): void
+    private function finding(?int $id, int $line, string $rule, string $correction, ?string $parameter = null): void
     {
-        $row = ['rule' => $rule, 'severity' => $severity, 'correction' => $correction];
+        $row = ['rule' => $rule, 'correction' => $correction];
         if ($id !== null) {
             $path = $this->entries[$id]['path'];
             $row += ['entry' => $id, 'path' => $path, 'pathSha256' => hash('sha256', $path)];
@@ -334,7 +418,7 @@ final class SnapshotPhpPlatform
     private array $providers = [];
     private const PLATFORM = '/\A(?:php(?:-(?:64bit|ipv6|zts|debug))?|hhvm|(?:ext|lib)-[a-z0-9_.-]+|composer(?:-runtime-api|-plugin-api)?)\z/iD';
 
-    public function __construct(private array $platform)
+    public function __construct(private array $platform, private bool $completeExtensions)
     {
         $directory = __DIR__ . '/third-party/composer-semver';
         require_once $directory . '/Constraint/ConstraintInterface.php';
@@ -387,7 +471,7 @@ final class SnapshotPhpPlatform
                         'platform' => $platform,
                         'correction' => $correction,
                     ];
-                    $available = $this->platform[$platform] ?? null;
+                    $available = $this->available($platform);
                     if ($available !== null) {
                         $row['available'] = $available;
                     }
@@ -401,13 +485,18 @@ final class SnapshotPhpPlatform
         return ['checked' => $checked, 'unverified' => $unverified, 'findings' => $findings];
     }
 
+    private function available(string $name): string|bool|null
+    {
+        return $this->platform[$name] ?? ($this->completeExtensions && str_starts_with($name, 'ext-') ? false : null);
+    }
+
     private function evaluate(string $name, mixed $rawConstraint, bool $conflict): ?bool
     {
         $constraint = $this->constraint($rawConstraint);
         if ($constraint === null) {
             return null;
         }
-        $available = $this->platform[$name] ?? null;
+        $available = $this->available($name);
         try {
             if (is_string($available)) {
                 $matches = $constraint->matches(new Constraint('==', $this->parser->normalize($available)));

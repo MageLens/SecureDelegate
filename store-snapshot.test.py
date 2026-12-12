@@ -128,9 +128,11 @@ return array(
         target.write_text(text)
         return target
 
-    def run_export(self, urls=None, scanner=None, store='default', extra=(), key=None, php_options=(), environment=None):
-        scanners = [scanner] if scanner else ([] if PHAR else [SCANNER])
-        return subprocess.run([PHP, *php_options, EXPORTER[1], store, str(self.output),
+    def run_export(self, urls=None, scanner=None, store='default', extra=(), key=None, php_options=(), environment=None,
+                   standalone=False):
+        entry = str(COLLECTOR) if standalone else EXPORTER[1]
+        scanners = [scanner] if scanner else ([] if PHAR and not standalone else [SCANNER])
+        return subprocess.run([PHP, *php_options, entry, store, str(self.output),
                                *(urls or self.urls()), *scanners, *extra], cwd=self.root,
                               input=key, text=True, capture_output=True, timeout=60,
                               env={**os.environ, **(environment or {})})
@@ -1553,10 +1555,15 @@ echo Acmeline\Badge\Block\Acmeline::html();
 
     def test_php_compatibility_detects_fully_qualified_null_default(self):
         self.put('app/code/Merchant/Addon/Resolver.php', r'<?php function resolve(array $args = (\NuLl)) {}')
-        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28'})
-        report = self.php_report(result, blocked=True)
-        self.assertTrue(any(f['rule'] == 'implicit-nullable' and f.get('parameter') == '$args'
-                            for f in report['findings']))
+        for target, standalone in [('8.4.28', False), ('9.0.0', True)]:
+            with self.subTest(target=target):
+                result = self.run_export(standalone=standalone, environment={'MAGELENS_SNAPSHOT_TARGET_PHP': target})
+                report = self.php_report(result, blocked=True)
+                self.assertTrue(any(f['rule'] == 'implicit-nullable' and f.get('parameter') == '$args'
+                                    for f in report['findings']))
+                if standalone:
+                    self.assertEqual(report['source']['versions']['9.0']['coverage'], 'static-nullability')
+                shutil.rmtree(next(self.output.parent.glob('export.php-compatibility-*')))
 
     def test_php_compatibility_blocks_staged_files_and_never_executes_them(self):
         module = 'app/code/Acmeline/Addon'
@@ -1588,12 +1595,16 @@ $second = fn (array $context = null) => $context;
                 report = self.php_report(result, blocked=True)
                 self.assertEqual(self.server.requests, ['/', '/product.html', '/category.html'])
                 self.assertEqual(report['exporterPhp'], php_version)
-                self.assertEqual(report['lintPhp'], php_version)
                 self.assertEqual(report['targetPhp'], '8.4.28')
-                if not php_version.startswith('8.4.28'):
-                    self.assertTrue(report['source']['unverified'])
-                if php_version.startswith('8.3.'):
-                    self.assertEqual(report['source']['implicitNullable'], 'static')
+                versions = report['source']['versions']
+                if PHAR:
+                    self.assertEqual(versions['8.4']['lintPhp'], '8.4.28')
+                    self.assertEqual(versions['8.4']['coverage'], 'native')
+                    self.assertEqual(report['source']['unverified'], [])
+                else:
+                    self.assertEqual(versions['.'.join(php_version.split('.')[:2])]['lintPhp'], php_version)
+                    if versions['8.4']['lintPhp'] != '8.4.28':
+                        self.assertTrue(report['source']['unverified'])
                 nullable = [f for f in report['findings'] if f['rule'] == 'implicit-nullable']
                 self.assertEqual({(Path(f['path']).name, f['line'], f['parameter']) for f in nullable},
                                  {('Mail.php', 4, '$manager'), ('Resolver.phtml', 2, '$args'),

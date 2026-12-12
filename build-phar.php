@@ -3,8 +3,10 @@
 
 declare(strict_types=1);
 
-if ($argc !== 3 || !str_ends_with($argv[1], '.phar') || !is_dir($argv[2])) {
-    fwrite(STDERR, "Usage: php -d phar.readonly=0 build-phar.php /path/to/securedelegate-VERSION.phar /path/to/gitleaks-bundle\n");
+if (!in_array($argc, [4, 5], true) || !str_ends_with($argv[1], '.phar') || !is_dir($argv[2]) || !is_dir($argv[3])
+    || (isset($argv[4]) && !in_array($argv[4], ['x64', 'arm64'], true))) {
+    fwrite(STDERR, "Usage: php -d phar.readonly=0 build-phar.php /path/to/securedelegate-VERSION.phar "
+        . "/path/to/gitleaks-bundle /path/to/php-linter-bundle [x64|arm64]\n");
     exit(2);
 }
 
@@ -23,6 +25,21 @@ foreach ([...$binaries, 'LICENSE'] as $file) {
     }
 }
 
+$linters = rtrim($argv[3], '/');
+$linterFiles = [];
+foreach (isset($argv[4]) ? [$argv[4]] : ['x64', 'arm64'] as $architecture) {
+    foreach (['8.3', '8.4', '8.5', '8.6'] as $minor) {
+        $name = "php-$minor-linux-$architecture";
+        foreach ([$name, "$name-LICENSE"] as $file) {
+            if (!is_file("$linters/$file") || !is_readable("$linters/$file")) {
+                fwrite(STDERR, "PHP linter bundle is missing $file. Run bash build-php-linter.sh on $architecture.\n");
+                exit(1);
+            }
+            $linterFiles[] = $file;
+        }
+    }
+}
+
 $archive = new Phar($output);
 $archive->startBuffering();
 foreach (['magelens-php-platform.json', 'store-snapshot.php', 'store-snapshot-config.php', 'store-snapshot-catalog.php', 'store-snapshot-mageos.php',
@@ -38,6 +55,13 @@ foreach ($binaries as $file) {
     $archive->addFile("$bundle/$file", "gitleaks/$file");
     $archive["gitleaks/$file"]->compress(Phar::GZ);
 }
+foreach ($linterFiles as $file) {
+    $archive->addFile("$linters/$file", "php-linters/$file");
+    if (!str_ends_with($file, '-LICENSE')) {
+        $archive["php-linters/$file"]->compress(Phar::GZ);
+    }
+}
+$archive->addFile(__DIR__ . '/third-party/musl/COPYRIGHT', 'php-linters/musl-COPYRIGHT');
 $archive->addFile(__DIR__ . '/LICENSE', 'LICENSE');
 $archive->addFile("$bundle/LICENSE", 'gitleaks/LICENSE');
 $archive->setStub(<<<'PHP'
