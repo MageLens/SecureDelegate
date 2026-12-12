@@ -47,7 +47,7 @@ final class SnapshotRestore
                 self::copyArchive($arguments[4], $copy, SnapshotTar::MAX_BYTES);
                 self::unpackKit($copy, $names, $result, $reviewed, $digest);
             } else {
-                self::restoreEntries(SnapshotTar::entries($reviewed, true), $names, $result, 'composer.lock');
+                self::restoreEntries(SnapshotTar::entries($reviewed), $names, $result, 'composer.lock');
             }
             publishSnapshotDirectory($result, $output);
         } finally {
@@ -123,7 +123,7 @@ final class SnapshotRestore
     private static function verifyKitSnapshot(string $snapshot, ?ZipArchive $kit): void
     {
         $remaining = $kit === null ? [] : ['composer.json' => true, 'composer.lock' => true];
-        foreach (SnapshotTar::entries($snapshot, true) as $entry) {
+        foreach (SnapshotTar::entries($snapshot) as $entry) {
             $path = $entry['path'];
             if (!$entry['directory'] && isset($remaining[$path])) {
                 if (self::readContents($entry['contents']) !== self::readArchiveFile($kit, "src/$path")) {
