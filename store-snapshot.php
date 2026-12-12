@@ -542,10 +542,13 @@ REGEX;
             if ($entry === null || $archived['directory'] || $archived['path'] !== $entry['path'] || $archived['mode'] !== $entry['mode']) {
                 throw new SnapshotError('The finished TAR inventory differs from the scanned inventory.');
             }
-            if (strlen($archived['bytes']) !== $entry['bytes'] || hash('sha256', $archived['bytes']) !== $entry['sha256']) {
+            $hash = hash_init('sha256');
+            foreach ($archived['contents'] as $chunk) {
+                hash_update($hash, $chunk);
+            }
+            if ($archived['size'] !== $entry['bytes'] || hash_final($hash) !== $entry['sha256']) {
                 throw new SnapshotError('The finished TAR bytes differ from the scanned files.');
             }
-            unset($archived);
         }
         if ($count !== count($this->entries)) {
             throw new SnapshotError('The finished TAR inventory differs from the scanned inventory.');

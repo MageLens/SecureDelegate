@@ -112,7 +112,8 @@ final class SnapshotTar
 
     /**
      * Read regular files and directories without extracting any archive paths.
-     * @return Generator<array{path: string, bytes: string, mode: int, directory: bool}>
+     * Consume each entry's contents before advancing the archive iterator.
+     * @return Generator<array{path: string, size: int, contents: Generator<int, string>, mode: int, directory: bool}>
      */
     public static function entries(string $archive, bool $gzip): Generator
     {
@@ -176,8 +177,13 @@ final class SnapshotTar
             if ($directory && str_ends_with($path, '/')) {
                 $path = substr($path, 0, -1);
             }
-            yield ['path' => $path, 'bytes' => $this->readBody($size),
+            $contents = $this->bodyChunks($size);
+            yield ['path' => $path, 'size' => $size, 'contents' => $contents,
                 'mode' => self::octal(substr($header, 100, 8)), 'directory' => $directory];
+            // A reader may skip file contents. Still consume the body and validate its padding.
+            while ($contents->valid()) {
+                $contents->next();
+            }
         }
         if ($count === 0 || $longName !== null || $this->read(self::BLOCK) !== $end) {
             throw new SnapshotError('The snapshot TAR is empty or has an invalid end marker.');
@@ -210,11 +216,25 @@ final class SnapshotTar
     private function readBody(int $size): string
     {
         $bytes = $this->read($size);
+        $this->readPadding($size);
+        return $bytes;
+    }
+
+    private function bodyChunks(int $size): Generator
+    {
+        for ($remaining = $size; $remaining > 0; $remaining -= $length) {
+            $length = min($remaining, 64 * 1024);
+            yield $this->read($length);
+        }
+        $this->readPadding($size);
+    }
+
+    private function readPadding(int $size): void
+    {
         $padding = self::padding($size);
         if ($this->read($padding) !== str_repeat("\0", $padding)) {
             throw new SnapshotError('The snapshot TAR contains invalid entry padding.');
         }
-        return $bytes;
     }
 
     private function read(int $size, bool $exact = true): string

@@ -1113,15 +1113,25 @@ echo Acmeline\Badge\Block\Acmeline::html();
 
     def test_gzip_export_and_restore_with_large_entries_under_memory_limit(self):
         names, mapping = self.masking_inputs()
+        max_file_bytes = 24_000_000  # SnapshotTar::MAX_FILE
+        rule = '/* style fixture */ .banner-large { display: flex; padding: 1rem; }\n'
+        repeats, padding = divmod(max_file_bytes, len(rule))
+        contents = rule * repeats + ' ' * padding
         styles = {}
-        for name in ('first', 'second'):
+        for name in ('alpha', 'beta'):
             path = f'lib/web/{name}.css'
-            rule = f'.{name} {{ display: block; }}\n'
-            contents = (rule * (22_000_000 // len(rule) + 1))[:22_000_000]
             self.put(path, contents)
             styles[path] = hashlib.sha256(contents.encode()).hexdigest()
-        self.put('lib/web/badge.js', '// Acmeline\n')
+        self.put('lib/web/name-badge.js', '// Acmeline\n')
         php_options = ('-d', 'memory_limit=64M')
+        result = self.run_export(extra=('--gzip',), php_options=php_options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        manifest = json.loads((self.output / 'manifest.json').read_text())
+        self.assertEqual({entry['path']: (entry['bytes'], entry['sha256']) for entry in manifest['files']
+                          if entry['path'] in styles},
+                         {path: (max_file_bytes, digest) for path, digest in styles.items()})
+
+        self.output = self.output.with_name('masked-export')
         result = self.run_export(extra=('--gzip', '--mask-names', str(names), str(mapping)), key='a1' * 32,
                                  php_options=php_options)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1129,7 +1139,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         restored = self.root.parent / 'restored-large'
         result = self.restore('restore-snapshot', mapping, archive, restored, php_options=php_options)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((restored / 'lib/web/badge.js').read_text(), '// Acmeline\n')
+        self.assertEqual((restored / 'lib/web/name-badge.js').read_text(), '// Acmeline\n')
         for path, digest in styles.items():
             self.assertEqual(hashlib.sha256((restored / path).read_bytes()).hexdigest(), digest)
         self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
@@ -1150,6 +1160,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = (self.output / 'snapshot.tar.gz').read_bytes()
         tar = gzip.decompress(payload)
+        first_padding = 512 + int(tar[124:136].strip(b'\0 '), 8)
+        self.assertNotEqual(first_padding % 512, 0)
         oversized = tarfile.TarInfo('lib/oversized.js')
         oversized.size = 24_000_001
         bad_inputs = {
@@ -1157,6 +1169,9 @@ echo Acmeline\Badge\Block\Acmeline::html();
             'bad-crc': (payload[:-8] + bytes([payload[-8] ^ 1]) + payload[-7:], 'gzip stream is corrupt'),
             'extra-member': (payload + gzip.compress(b''), 'gzip stream has trailing data'),
             'incomplete-tar': (gzip.compress(tar[:-512]), 'TAR is truncated'),
+            'invalid-entry-padding': (
+                gzip.compress(tar[:first_padding] + b'x' + tar[first_padding + 1:]), 'TAR contains invalid entry padding'
+            ),
             'oversized-entry': (gzip.compress(oversized.tobuf()), 'TAR exceeds the supported bounds'),
         }
         source = self.root.parent / 'snapshot'

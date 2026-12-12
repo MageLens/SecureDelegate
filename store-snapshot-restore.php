@@ -121,7 +121,7 @@ final class SnapshotRestore
         foreach (self::snapshotEntries($snapshot, $signature) as $entry) {
             $path = $entry['path'];
             if (!$entry['directory'] && isset($remaining[$path])) {
-                if ($entry['bytes'] !== self::readArchiveFile($kit, "src/$path")) {
+                if (self::readContents($entry['contents']) !== self::readArchiveFile($kit, "src/$path")) {
                     break;
                 }
                 unset($remaining[$path]);
@@ -257,8 +257,18 @@ final class SnapshotRestore
             if (($type !== 0 && $type !== ($directory ? 0040000 : 0100000)) || ($directory && $entry['size'] !== 0)) {
                 throw new SnapshotError('The reviewed ZIP contains a link, special file or invalid directory.');
             }
-            yield ['path' => $path, 'bytes' => self::readEntry($zip, $entry, $directory), 'mode' => $mode, 'directory' => $directory];
+            yield ['path' => $path, 'contents' => [self::readEntry($zip, $entry, $directory)],
+                'mode' => $mode, 'directory' => $directory];
         }
+    }
+
+    private static function readContents(iterable $chunks): string
+    {
+        $bytes = '';
+        foreach ($chunks as $chunk) {
+            $bytes .= $chunk;
+        }
+        return $bytes;
     }
 
     private static function restoreEntries(iterable $entries, SnapshotNames $names, string $result, ?string $lockPath,
@@ -268,12 +278,13 @@ final class SnapshotRestore
         $outputPaths = new SnapshotPortablePaths();
         $kit?->reservePaths($outputPaths);
         $seen = [];
-        foreach ($entries as ['path' => $originalPath, 'bytes' => $originalBytes, 'mode' => $mode, 'directory' => $directory]) {
+        foreach ($entries as ['path' => $originalPath, 'contents' => $contents, 'mode' => $mode, 'directory' => $directory]) {
             if (isset($seen[$originalPath])) {
                 throw new SnapshotError('The reviewed archive contains a duplicate path.');
             }
             $seen[$originalPath] = true;
             $inputPaths->add($originalPath, $directory);
+            $originalBytes = self::readContents($contents);
             [$path, $bytes] = [$originalPath, $originalBytes];
             if (!$kit?->preserves($path, $directory)) {
                 [$path, $bytes] = !$directory && $path === $lockPath
