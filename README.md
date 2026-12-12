@@ -12,7 +12,7 @@ Download the PHAR, then run it from the root of your installed Magento build. [S
 php /path/to/securedelegate.phar
 ```
 
-SecureDelegate selects the default active storefront, tests the homepage, a product detail page and a category listing page, then prints the path to `snapshot.tar` for local review. Gitleaks is bundled. Run `php /path/to/securedelegate.phar --gzip` to produce `snapshot.tar.gz` for local testing and rollout qualification. Use the default `snapshot.tar` for hosted uploads until both upload and generation support gzip. [Rollout tracker](https://github.com/MageLens/SecureDelegate/issues/9)
+SecureDelegate selects the default active storefront, tests the homepage, a product detail page and a category listing page, then prints the path to `snapshot.tar` for local review. Gitleaks is bundled. Run `php /path/to/securedelegate.phar --gzip` to produce `snapshot.tar.gz` for local testing and rollout qualification. During the rollout, hosted uploads of unmasked exports use `snapshot.tar`. Keep masked exports local until both hosted upload and generation support gzip. Once both support it, upload the original masked `snapshot.tar.gz` so the generated kit can be restored with its recovery file. [Rollout tracker](https://github.com/MageLens/SecureDelegate/issues/9)
 
 ## Prerequisites
 
@@ -67,7 +67,14 @@ php "$phar" default /path/to/new-snapshot \
   --preview-names /private/names.json < /private/snapshot.key
 ```
 
-Repeat with `--mask-names /private/names.json /private/snapshot.recovery` to write the snapshot and a separate authenticated, encrypted recovery file bound to the exact archive SHA-256. Place `--gzip` before `--mask-names` to create the `snapshot.tar.gz` required for restoration. Upload only the reviewed snapshot archive. Keep the original gzip archive, recovery file and key for restoring generated tests.
+Repeat with `--mask-names /private/names.json /private/snapshot.recovery`. This always writes `snapshot.tar.gz` and a separate authenticated, encrypted recovery file bound to the SHA-256 of the compressed archive.
+
+```sh
+php "$phar" default /path/to/new-snapshot \
+  --mask-names /private/names.json /private/snapshot.recovery < /private/snapshot.key
+```
+
+Keep the original gzip archive, recovery file and key for restoring generated tests. When hosted gzip uploads are available, share only the reviewed archive. If an earlier masked export produced `snapshot.tar`, export again to create a gzip archive and matching recovery file. The old recovery file authenticates the original TAR bytes.
 
 Matching applies to literal occurrences in filenames and in supported UTF-8 source, layout, configuration, style, fixture and snapshot files. It also checks for residual names visible in common percent, HTML, and JavaScript-style hex escapes. Overlapping names, existing aliases, undeclared case variants, file extension changes and recognized occurrences in unsupported formats stop the export. When the root Composer lockfile has a content hash, masking verifies it against the original manifest before updating it for the masked manifest. The encrypted mapping records the original hash for source restoration. Names assembled at runtime, stored outside the snapshot, hidden in other encodings or rendered into images require local review. Probe results describe the original build. When a store code is masked, the receipt retains reachability and drops the original store's identity evidence. Rehearse the masked build in a disposable Magento environment before upload.
 

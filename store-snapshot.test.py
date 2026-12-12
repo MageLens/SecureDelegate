@@ -360,9 +360,8 @@ INSERT INTO {prefix}core_config_data VALUES
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout, re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
 
-    def mask_export(self, names, mapping, key='a1' * 32, compressed=True, **kwargs):
-        flags = ('--gzip',) if compressed else ()
-        return self.run_export(extra=(*flags, '--mask-names', str(names), str(mapping)), key=key, **kwargs)
+    def mask_export(self, names, mapping, key='a1' * 32, **kwargs):
+        return self.run_export(extra=('--mask-names', str(names), str(mapping)), key=key, **kwargs)
 
     def restore(self, mode, mapping, archive, output, kit=None, key='a1' * 32, php_options=()):
         inputs = [str(kit)] if kit is not None else []
@@ -1042,17 +1041,12 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual((restored / path).stat().st_mode & 0o777, 0o700)
         self.assertEqual((restored / empty_path).read_bytes(), b'')
 
-    def test_gzip_round_trip_matches_masked_tar_and_restores_zip_kit(self):
+    def test_masked_export_uses_gzip_and_restores_source_and_zip_kit(self):
         names, mapping = self.masking_inputs()
         path = f"lib/web/{'a' * 140}/Acmeline-{'b' * 110}.js"
         self.put(path, '// Acmeline\n').chmod(0o755)
         self.put('lib/web/series.js', '/*\n' + '\n'.join(str(number ** 3) for number in range(4096)) + '\n*/\n')
-        result = self.mask_export(names, mapping.with_name('tar.recovery'), compressed=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        plain = self.output / 'snapshot.tar'
-
-        self.output = self.output.with_name('compressed')
-        result = self.run_export(extra=('--gzip', '--mask-names', str(names), str(mapping)), key='a1' * 32)
+        result = self.mask_export(names, mapping)
         self.assertEqual(result.returncode, 0, result.stderr)
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
         archive = self.output / 'snapshot.tar.gz'
@@ -1068,7 +1062,6 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual(manifest['archiveSha256'], digest)
         self.assertNotIn('tarSha256', manifest)
         self.assertFalse((self.output / 'snapshot.tar').exists())
-        self.assertEqual(gzip.decompress(payload), plain.read_bytes())
         with tarfile.open(archive, 'r:gz') as snapshot:
             self.assertEqual(snapshot.getnames(), [file['path'] for file in manifest['files']])
             self.assertEqual(manifest['expandedBytes'], sum(member.size for member in snapshot))
@@ -1099,7 +1092,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         modified = self.root.parent / 'modified'
         # Change the gzip header without changing the decompressed bytes.
         modified.write_bytes(payload[:4] + bytes([payload[4] ^ 1]) + payload[5:])
-        self.assertEqual(gzip.decompress(modified.read_bytes()), plain.read_bytes())
+        self.assertEqual(gzip.decompress(modified.read_bytes()), gzip.decompress(payload))
         rejected = self.root.parent / 'rejected'
         for mode, bundle in [('restore-snapshot', None), ('restore-kit', kit)]:
             result = self.restore(mode, mapping, modified, rejected, kit=bundle)

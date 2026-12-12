@@ -869,7 +869,7 @@ REGEX;
             throw new SnapshotError('The masking rules change the snapshot configuration schema or its supported settings.');
         }
         $names->preview();
-        return $preview ? null : $masked->archive($maskedReceipt, $gzip);
+        return $preview ? null : $masked->archive($maskedReceipt, gzip: true);
     }
 
     private static function checkedMaskedReceipt(array $receipt, string $bytes): array
@@ -1006,6 +1006,7 @@ function snapshotMain(array $arguments): void
         $scannerUsage = $packaged ? '[/absolute/path/to/gitleaks]' : '/absolute/path/to/gitleaks';
         throw new SnapshotError(snapshotUsagePrefix($arguments[0]) . 'STORE_CODE /new/output-dir [HOMEPAGE_URL] '
             . $scannerUsage . ' [--gzip] [--preview-names /rules.json | --mask-names /rules.json /mapping]'
+            . "\n--mask-names writes snapshot.tar.gz and its recovery file."
             . ($packaged ? "\nRun from the installed Magento root with no arguments or --gzip for automatic export." : ''));
     }
     $store = $automatic ? null : $arguments[1];
