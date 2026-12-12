@@ -206,13 +206,32 @@ INSERT INTO {prefix}url_rewrite VALUES ('product', 12, 7, 'product.html'),
         self.assertEqual(output.stat().st_mode & 0o777, 0o700)
         self.assertIn(str(output / 'snapshot.tar.gz'), result.stdout)
         self.assertEqual(sorted(path.name for path in output.iterdir()),
-                         ['manifest.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
+                         ['manifest.json', 'php-compatibility.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
         with tarfile.open(output / 'snapshot.tar.gz', 'r:gz') as archive:
             receipt = json.loads(read_tar_file(archive, 'magelens-snapshot.json'))
             self.assertEqual(receipt['storeCode'], 'default')
             self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
             self.assertNotIn('app/etc/env.php', archive.getnames())
         self.assertNotIn(CANARY, result.stdout + result.stderr)
+
+        if PHAR:
+            bad = self.put('app/code/Merchant/Mail/Sender.php',
+                           '<?php class Sender { function __construct(stdClass $manager = null) {} }')
+            self.server.requests.clear()
+            rejected = subprocess.run([*EXPORTER], cwd=self.root, stdin=subprocess.DEVNULL,
+                                      text=True, capture_output=True, timeout=60,
+                                      env={**os.environ, 'HOME': str(self.root.parent)})
+            self.assertEqual(self.server.requests, list(pages))
+            self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+            self.assertIn('PHP compatibility blocked the snapshot', rejected.stderr)
+            failures = list(self.root.parent.glob('securedelegate-*.php-compatibility-*'))
+            self.assertEqual(len(failures), 1)
+            report = json.loads((failures[0] / 'php-compatibility.json').read_text())
+            self.assertEqual(report['findings'][0]['parameter'], '$manager')
+            self.assertEqual(list(self.root.parent.glob('securedelegate-*/snapshot.tar.gz')), [output / 'snapshot.tar.gz'])
+            self.assertEqual(list(self.root.parent.glob('securedelegate-*/snapshot.tar.gz.sha256')),
+                             [output / 'snapshot.tar.gz.sha256'])
+            bad.unlink()
 
         schema.write_text(f"INSERT INTO {prefix}url_rewrite VALUES "
                           "('product', 13, 7, 'another-friendly-url.html'), "
@@ -439,7 +458,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         manifest = self.output / 'manifest.json'
         self.assertNotIn('acmeline', manifest.read_text().lower())
         self.assertEqual(sorted(path.name for path in self.output.iterdir()),
-                         ['manifest.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
+                         ['manifest.json', 'php-compatibility.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
         masked = self.root.parent / 'masked-shop'
         with tarfile.open(archive, 'r:gz') as snapshot:
             self.assertTrue(set(excluded).isdisjoint(snapshot.getnames()))
@@ -1475,6 +1494,44 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertNotIn(CANARY, report.read_text())
         return json.loads(report.read_text())
 
+    def test_php_compatibility_blocks_all_three_deprecations_when_lint_exits_zero(self):
+        module = 'app/code/Merchant/Mail'
+        paths = [
+            self.put(f'{module}/Sender.php', '<?php class Sender { function __construct(stdClass $manager = null) {} }'),
+            self.put(f'{module}/Resolvers.php', '<?php function first(array $args = null) {}\n'
+                                                'function second(array $context = null) {}'),
+        ]
+        lint = subprocess.run([PHP, '-d', 'error_reporting=-1', '-d', 'display_errors=stderr',
+                               '-d', 'log_errors=0', '-l', *paths], capture_output=True, text=True)
+        self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+        if subprocess.check_output([PHP, '-r', 'echo (int) (PHP_VERSION_ID >= 80400);'], text=True) == '1':
+            self.assertEqual((lint.stdout + lint.stderr).count('as nullable is deprecated'), 3)
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': ''})
+        report = self.php_report(result, blocked=True)
+        self.assertEqual(self.server.requests, ['/', '/product.html', '/category.html'])
+        self.assertEqual(report['targetPhp'], '8.4.28')
+        self.assertEqual(report['targetPhpSource'], 'MageLens v1.10.0')
+        self.assertCountEqual([(f['rule'], f['parameter'], f['severity']) for f in report['findings']],
+                              [('implicit-nullable', '$context', 'blocker'),
+                          ('implicit-nullable', '$args', 'blocker'),
+                               ('implicit-nullable', '$manager', 'blocker')])
+
+    def test_php_compatibility_classifies_compile_warnings_and_deprecations(self):
+        module = 'app/code/Merchant/Addon'
+        self.put(f'{module}/Advisory.php', '<?php function render($name) { return "${name}"; }')
+        result = self.run_export()
+        report = self.php_report(result, blocked=False)
+        self.assertEqual([(f['rule'], f['severity']) for f in report['findings']],
+                         [('php-compile-advisory', 'warning')])
+        shutil.rmtree(self.output)
+        self.put(f'{module}/Order.php', '<?php function ordered(?array $args = null, string $template) {}')
+        self.put(f'{module}/Switch.php', '<?php foreach ([] as $x) { switch ($x) { default: continue; } }')
+        result = self.run_export()
+        report = self.php_report(result, blocked=True)
+        self.assertEqual({(f['rule'], f['severity']) for f in report['findings']},
+                         {('php-compile-advisory', 'warning'), ('magento-compile-warning', 'blocker'),
+                          ('optional-before-required', 'blocker')})
+
     def test_php_compatibility_blocks_staged_files_and_never_executes_them(self):
         module = 'app/code/Acmeline/Addon'
         marker = self.root / 'executed'
@@ -1530,7 +1587,8 @@ $second = fn (array $context = null) => $context;
         self.put(f'{module}/Resolver.phtml', '<?php function resolve(array|null $args = null) {}')
         self.put(f'{module}/Ordered.php', '<?php function ordered(string $template, ?array $args = null) {}')
         self.put(f'{module}/ZBroken.php', '<?php function clean() {}')
-        self.put(f'{module}/ZZBroken.php', '<?php function untyped($value = null, mixed $config = null) {}')
+        self.put(f'{module}/ZZBroken.php', '<?php function untyped($value = null, mixed $config = null) {}\n'
+                                          'class Clean { function list((Countable&Iterator)|null $value = null) {} }')
         for masked in (False, True):
             with self.subTest(corrected=True, masked=masked):
                 result = self.mask_export(names, mapping, environment=target) if masked else self.run_export(environment=target)
@@ -1546,6 +1604,21 @@ $second = fn (array $context = null) => $context;
                         self.assertFalse(any('Acmeline' in f for f in archive.getnames()))
                 self.assertTrue((self.output / 'snapshot.tar.gz.sha256').is_file())
                 shutil.rmtree(self.output)
+
+    def test_php_compatibility_uses_the_bundled_target_extension_versions(self):
+        path = self.root / 'composer.json'
+        manifest = json.loads(path.read_text())
+        manifest['require'] = {'php': '~8.4.0', 'ext-intl': '^8.4', 'ext-json': '*',
+                               'ext-curl': '^99.0', 'ext-unknown': '*', 'composer-runtime-api': '^2.2'}
+        path.write_text(json.dumps(manifest))
+        report = self.php_report(self.run_export(environment={
+            'MAGELENS_SNAPSHOT_TARGET_PHP': '', 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
+        }), blocked=True)
+        self.assertEqual(report['platform']['checked'], 5)
+        self.assertEqual(report['platform']['unverified'], 1)
+        self.assertEqual(report['platform']['profile']['architecture'], 'linux/amd64')
+        self.assertEqual({(f['platform'], f['severity']) for f in report['findings']},
+                         {('ext-curl', 'blocker'), ('ext-unknown', 'unverified')})
 
     def test_php_compatibility_checks_root_and_locked_production_platform(self):
         root_path = self.root / 'composer.json'

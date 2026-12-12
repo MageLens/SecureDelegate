@@ -25,9 +25,14 @@ foreach ([...$binaries, 'LICENSE'] as $file) {
 
 $archive = new Phar($output);
 $archive->startBuffering();
-foreach (['store-snapshot.php', 'store-snapshot-config.php', 'store-snapshot-catalog.php', 'store-snapshot-mageos.php',
-    'store-snapshot-names.php', 'store-snapshot-restore.php', 'store-snapshot-tar.php'] as $file) {
+foreach (['magelens-php-platform.json', 'store-snapshot.php', 'store-snapshot-config.php', 'store-snapshot-catalog.php', 'store-snapshot-mageos.php',
+    'store-snapshot-names.php', 'store-snapshot-php.php', 'store-snapshot-restore.php', 'store-snapshot-tar.php'] as $file) {
     $archive->addFile(__DIR__ . '/' . $file, $file);
+}
+$semver = 'third-party/composer-semver';
+foreach (['LICENSE', 'README.md', 'VersionParser.php', 'Constraint/Bound.php', 'Constraint/Constraint.php',
+    'Constraint/ConstraintInterface.php', 'Constraint/MatchAllConstraint.php', 'Constraint/MultiConstraint.php'] as $file) {
+    $archive->addFile(__DIR__ . "/$semver/$file", "$semver/$file");
 }
 foreach ($binaries as $file) {
     $archive->addFile("$bundle/$file", "gitleaks/$file");
