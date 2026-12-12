@@ -14,6 +14,7 @@ final class SnapshotError extends RuntimeException {}
 require __DIR__ . '/store-snapshot-config.php';
 require __DIR__ . '/store-snapshot-mageos.php';
 require __DIR__ . '/store-snapshot-tar.php';
+require __DIR__ . '/store-snapshot-php.php';
 
 final class StoreSnapshot
 {
@@ -771,11 +772,14 @@ REGEX;
         return [$root, $lock, $locked];
     }
 
-    private function checkPhpCompatibility(array $composer): void
+    private function checkPhpCompatibility(array $composer, ?string $target, array $substituted = []): void
     {
-        require_once __DIR__ . '/store-snapshot-php.php';
         // The secret scan has already cleared the paths and bytes in this final inventory.
-        $report = (new SnapshotPhpCompatibility($this->work . '/payload', $this->entries, $this->root))->report(...$composer);
+        $php = new SnapshotPhpCompatibility($this->work . '/payload', $this->entries, $this->root, $target);
+        if ($substituted !== []) {
+            $php->validateSyntax($substituted);
+        }
+        $report = $php->report(...$composer);
         $bytes = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
         if (!in_array('blocker', array_column($report['findings'], 'severity'), true)) {
             $this->write('result/php-compatibility.json', $bytes);
@@ -825,12 +829,16 @@ REGEX;
                 throw new SnapshotError('A required Magento or Composer file was not staged. Use a stable, complete installed build.');
             }
         }
+        $target = SnapshotPhpCompatibility::targetPhp();
         $receipt = ['version' => 2, 'storeCode' => $store, 'phpVersion' => PHP_VERSION, ...$probes];
+        if ($target !== null && $target !== PHP_VERSION) {
+            $receipt['targetPhp'] = $target;
+        }
         $this->stage('magelens-snapshot.json', json_encode($receipt, JSON_THROW_ON_ERROR) . "\n", 0644);
         $this->scan();
         $composerMetadata = $this->checkComposer();
         if ($names === null) {
-            $this->checkPhpCompatibility($composerMetadata);
+            $this->checkPhpCompatibility($composerMetadata, $target);
             return $this->archive($receipt);
         }
 
@@ -846,6 +854,7 @@ REGEX;
             'pathSha256' => hash('sha256', $entry['path']), 'reason' => $entry['reason'],
         ], $this->omissions);
         $paths = new SnapshotPortablePaths();
+        $substituted = [];
         $composer = $this->stagedBytes('composer.json');
         foreach ($this->entries as $id => $entry) {
             $original = $this->work . '/payload/' . $id;
@@ -860,7 +869,12 @@ REGEX;
                 }
                 [$path, $bytes] = $names->maskComposerLock($bytes, $composer, $maskedComposer);
             } else {
-                [$path, $bytes] = $names->mask($entry['path'], $bytes, deferPhpLint: !$preview);
+                [$path, $maskedBytes] = $names->mask($entry['path'], $bytes);
+                if ($maskedBytes !== $bytes && SnapshotNames::phpPath($path) && !self::lintedPhpPath($path)) {
+                    $substituted[] = $id;
+                }
+                $bytes = $maskedBytes;
+                unset($maskedBytes);
             }
             if ($entry['path'] === 'magelens-snapshot.json') {
                 $maskedReceipt = self::checkedMaskedReceipt($receipt, $bytes);
@@ -892,10 +906,8 @@ REGEX;
         if (SnapshotConfig::export($maskedConfig, $maskedReceipt['storeCode']) !== $maskedConfig) {
             throw new SnapshotError('The masking rules change the snapshot configuration schema or its supported settings.');
         }
-        if (!$preview) {
-            $masked->checkPhpCompatibility($maskedComposerMetadata);
-        }
         $names->preview();
+        $masked->checkPhpCompatibility($maskedComposerMetadata, $target, $substituted);
         return $preview ? null : $masked->archive($maskedReceipt);
     }
 
@@ -1102,7 +1114,7 @@ function snapshotMain(array $arguments): void
             return;
         }
         if ($mapping !== null) {
-            $names->seal($mapping, $key, $result['sha256']);
+            $names->seal($mapping, $key, $result['sha256'], SnapshotPhpCompatibility::targetPhp());
             $sealed = true;
         }
         publishSnapshotDirectory($result['directory'], $output);

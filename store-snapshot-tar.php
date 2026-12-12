@@ -260,8 +260,9 @@ final class SnapshotTar
 
     private function inflateChunk(): string
     {
-        // Bound each inflate call even when the input consists of highly compressible data.
-        $chunk = fread($this->stream, 4096);
+        // Restore can retain the last inflated chunk while allocating a 24 MB file.
+        // Keep that buffer near 1 MiB or less even for highly compressible input.
+        $chunk = fread($this->stream, 1024);
         if ($chunk === false || $chunk === '') {
             throw new SnapshotError('The snapshot gzip stream is truncated.');
         }

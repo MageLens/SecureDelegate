@@ -10,8 +10,10 @@ use Composer\Semver\VersionParser;
 
 final class SnapshotPhpCompatibility
 {
-    private const MINORS = ['8.3', '8.4', '8.5', '8.6'];
-    private const VERSION = '/\A[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}(?:[-+.]?[A-Za-z0-9]+(?:[.+-][A-Za-z0-9]+)*)?\z/D';
+    // Reference releases for standalone Composer checks without a native linter.
+    private const RELEASES = ['8.3' => '8.3.37', '8.4' => '8.4.28', '8.5' => '8.5.13', '8.6' => '8.6.0'];
+    public const RELEASE = '/\A[1-9][0-9]?\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})\z/D';
+    private const CLI_VERSION = '/\A(\d+\.\d+\.\d+)(?:[-+](?!RC|alpha|beta|dev)[A-Za-z0-9][A-Za-z0-9.+~_-]{0,95})?\z/iD';
     private const NULLABLE_FIX = 'Add an explicit nullable type such as ?T or T|null. '
         . 'If a required parameter follows, remove the default to preserve argument order, '
         . 'or move the required parameter first and update callers.';
@@ -20,29 +22,65 @@ final class SnapshotPhpCompatibility
 
     private string $lintBinary;
     private array $linters;
-    private ?string $target;
-    private ?array $profile = null;
-    private array $platform;
     private array $findings = [];
     private int $linted = 0;
 
-    public function __construct(private string $payload, private array $entries, string $magentoRoot)
+    public function __construct(private string $payload, private array $entries, string $magentoRoot, private ?string $target,
+        bool $targetOnly = false)
     {
-        $target = getenv('MAGELENS_SNAPSHOT_TARGET_PHP');
-        $platform = [];
-        if ($target === false || $target === '') {
-            $profile = json_decode(file_get_contents(__DIR__ . '/magelens-php-platform.json'), true, flags: JSON_THROW_ON_ERROR);
-            $platform = $profile['packages'];
-            unset($profile['packages']);
-            $this->profile = $profile;
-            $target = $platform['php'];
+        $minors = $targetOnly ? [self::minor($target ?? PHP_VERSION)] : array_keys(self::RELEASES);
+        $this->linters = $this->loadLinters($magentoRoot, $minors);
+    }
+
+    public static function targetPhp(): ?string
+    {
+        if (!preg_match(self::CLI_VERSION, PHP_VERSION)) {
+            throw new SnapshotError('Run SecureDelegate with a stable PHP release from 8.3 through 8.6.');
         }
-        $this->target = $target === 'unknown' ? null : $target;
-        if ($this->target !== null && !preg_match(self::VERSION, $this->target)) {
+        $target = getenv('MAGELENS_SNAPSHOT_TARGET_PHP');
+        if ($target === false || $target === '') {
+            return self::release(PHP_VERSION);
+        }
+        if ($target === 'unknown') {
+            return null;
+        }
+        if (!preg_match(self::RELEASE, $target)) {
             throw new SnapshotError('Set MAGELENS_SNAPSHOT_TARGET_PHP to the exact MageLens PHP version or unknown.');
         }
-        $this->linters = $this->loadLinters($magentoRoot);
-        $this->platform = [...$platform, ...self::targetExtensions(), 'php' => $this->target];
+        return $target;
+    }
+
+    private function platform(): array
+    {
+        $extensions = self::targetExtensions();
+        $profile = json_decode(file_get_contents(__DIR__ . '/magelens-php-platform.json'), true, flags: JSON_THROW_ON_ERROR);
+        if ($this->target === $profile['packages']['php']) {
+            $packages = $profile['packages'];
+            unset($profile['packages']);
+            if ($extensions !== null) {
+                // A custom inventory replaces every extension, including those in the release image.
+                $packages = array_filter($packages, static fn ($name) => !str_starts_with($name, 'ext-'), ARRAY_FILTER_USE_KEY);
+                $packages += $extensions;
+            }
+            return [$packages, $extensions === null, $profile];
+        }
+        if ($extensions !== null || getenv('MAGELENS_SNAPSHOT_TARGET_PHP')) {
+            return [$extensions ?? [], false, null];
+        }
+        $packages = [];
+        foreach (get_loaded_extensions() as $name) {
+            $version = phpversion($name);
+            $packages['ext-' . strtolower(str_replace(' ', '-', $name))] = $version === false ? true : $version;
+        }
+        if (PHP_INT_SIZE === 8) {
+            $packages['php-64bit'] = $this->target;
+        }
+        return [$packages, true, ['source' => 'exporter']];
+    }
+
+    private static function release(string $version): string
+    {
+        return preg_match(self::CLI_VERSION, $version, $match) ? $match[1] : '';
     }
 
     private static function minor(string $version): string
@@ -50,13 +88,17 @@ final class SnapshotPhpCompatibility
         return implode('.', array_slice(explode('.', $version), 0, 2));
     }
 
-    private function loadLinters(string $magentoRoot): array
+    private function loadLinters(string $magentoRoot, array $minors): array
     {
         $linters = [self::minor(PHP_VERSION) => [PHP_BINARY, PHP_VERSION]];
         $architecture = snapshotLinuxArchitecture();
         $packaged = str_starts_with(__DIR__, 'phar://');
         if ($packaged && $architecture !== null) {
-            foreach (self::MINORS as $minor) {
+            foreach ($minors as $minor) {
+                if (isset($linters[$minor]) && $this->target === self::release(PHP_VERSION)) {
+                    // Keep the exact client patch even when the PHAR bundles a different release.
+                    continue;
+                }
                 $name = "php-$minor-linux-$architecture";
                 $entry = __DIR__ . '/php-linters/' . $name . '.gz';
                 if (!is_file($entry)) {
@@ -67,7 +109,7 @@ final class SnapshotPhpCompatibility
                 $linters[$minor] = [$binary, $this->probeLinter($binary, $minor)];
             }
         } elseif (!$packaged) {
-            foreach (self::MINORS as $minor) {
+            foreach ($minors as $minor) {
                 $binary = "/usr/bin/php$minor";
                 $resolved = realpath($binary);
                 if (!isset($linters[$minor]) && $resolved && is_file($resolved) && is_executable($resolved)
@@ -92,7 +134,7 @@ final class SnapshotPhpCompatibility
     private function probeLinter(string $binary, ?string $minor = null): string
     {
         [$status, $version, $errors] = $this->run($binary, ['-r', 'echo PHP_SAPI === "cli" ? PHP_VERSION : "";']);
-        if ($status !== 0 || $errors !== '' || !preg_match(self::VERSION, $version)
+        if ($status !== 0 || $errors !== '' || self::release($version) === ''
             || version_compare($version, '8.3.0', '<') || ($minor !== null && self::minor($version) !== $minor)) {
             throw new SnapshotError($minor === null
                 ? 'MAGELENS_SNAPSHOT_LINT_PHP must run PHP CLI 8.3 or later.'
@@ -101,11 +143,11 @@ final class SnapshotPhpCompatibility
         return $version;
     }
 
-    private static function targetExtensions(): array
+    private static function targetExtensions(): ?array
     {
         $input = getenv('MAGELENS_SNAPSHOT_TARGET_EXTENSIONS');
         if ($input === false || $input === '') {
-            return [];
+            return null;
         }
         $message = 'Set MAGELENS_SNAPSHOT_TARGET_EXTENSIONS to a JSON object of extension names and versions, true or false.';
         $extensions = json_decode($input);
@@ -133,7 +175,8 @@ final class SnapshotPhpCompatibility
         try {
             // A clean CLI configuration avoids local startup hooks and duplicate log output.
             $process = @proc_open([$binary, '-n', '-d', 'error_reporting=-1', '-d', 'display_errors=stderr',
-                '-d', 'log_errors=0', '-d', 'short_open_tag=' . (int) (bool) ini_get('short_open_tag'), ...$arguments],
+                '-d', 'log_errors=0', '-d', 'fatal_error_backtraces=0',
+                '-d', 'short_open_tag=' . (int) (bool) ini_get('short_open_tag'), ...$arguments],
                 [0 => ['file', '/dev/null', 'r'], 1 => $stdout, 2 => $stderr], $pipes, $this->payload);
             $status = is_resource($process) ? proc_close($process) : -1;
             rewind($stdout);
@@ -155,10 +198,34 @@ final class SnapshotPhpCompatibility
         }
     }
 
+    // Check PHP changed by name substitution outside the app/code compatibility scan.
+    public function validateSyntax(array $ids): void
+    {
+        $minor = self::minor($this->target ?? PHP_VERSION);
+        $linter = $this->linters[$minor] ?? null;
+        if ($linter === null || ($this->target !== null && self::release($linter[1]) !== $this->target)) {
+            throw new SnapshotError("Name substitution requires the target PHP $minor CLI. Set MAGELENS_SNAPSHOT_LINT_PHP.");
+        }
+        $this->lintBinary = $linter[0];
+        foreach (array_chunk($ids, 128) as $batch) {
+            $this->findings = [];
+            $this->lint($batch);
+            foreach ($this->findings as $finding) {
+                if ($finding['rule'] === 'php-lint-incomplete') {
+                    throw new SnapshotError('Cannot verify PHP syntax after name substitution.');
+                }
+                if (in_array($finding['rule'], ['php-syntax', 'php-compile-error'], true)) {
+                    throw new SnapshotError("Name substitution produced invalid source syntax (path SHA-256 {$finding['pathSha256']}).");
+                }
+            }
+        }
+        $this->findings = [];
+    }
+
     public function report(array $root, array $lock, array $packages): array
     {
         $targetMinor = $this->target === null ? null : self::minor($this->target);
-        $minors = self::MINORS;
+        $minors = array_keys(self::RELEASES);
         if ($targetMinor !== null && !in_array($targetMinor, $minors, true)) {
             $minors[] = $targetMinor;
         }
@@ -169,12 +236,15 @@ final class SnapshotPhpCompatibility
             }
         }
 
-        $versions = $findings = [];
+        [$platform, $complete, $profile] = $this->platform();
+        $versions = $findings = $phpVersions = [];
         $static = null;
         foreach ($minors as $minor) {
             $this->findings = [];
             $this->linted = 0;
             $linter = $this->linters[$minor] ?? null;
+            $phpVersions[$minor] = $minor === $targetMinor ? $this->target
+                : (isset($linter) ? self::release($linter[1]) : self::RELEASES[$minor]);
             $coverage = $linter === null ? 'unavailable' : 'native';
             $selected = $targetMinor === null || $targetMinor === $minor;
             if ($linter !== null) {
@@ -195,8 +265,9 @@ final class SnapshotPhpCompatibility
             }
 
             $incomplete = in_array('php-lint-incomplete', array_column($this->findings, 'rule'), true);
+            $missingTarget = $targetMinor === $minor && $files !== [] && self::release($linter[1] ?? '') !== $this->target;
             $status = match (true) {
-                $incomplete => 'unverified',
+                $incomplete, $missingTarget => 'unverified',
                 $this->findings !== [] => 'failed',
                 $linter !== null => 'passed',
                 default => 'unverified',
@@ -207,9 +278,11 @@ final class SnapshotPhpCompatibility
                 'linted' => $this->linted,
                 'status' => $status,
             ];
-            if ($linter === null && $targetMinor === $minor && $files !== []) {
+            if (!isset(self::RELEASES[$minor])) {
+                $this->finding(null, 0, 'unsupported-target-php', 'Select a supported PHP release from 8.3 through 8.6.');
+            } elseif ($missingTarget) {
                 $this->finding(null, 0, 'target-lint-unavailable',
-                    "Use the bundled PHAR or set MAGELENS_SNAPSHOT_LINT_PHP to a trusted local PHP $minor executable and rerun.");
+                    "Use the bundled PHAR or set MAGELENS_SNAPSHOT_LINT_PHP to a trusted local PHP {$this->target} executable and rerun.");
             }
             foreach ($this->findings as $finding) {
                 $key = serialize($finding);
@@ -221,26 +294,28 @@ final class SnapshotPhpCompatibility
             }
         }
 
-        $platformChecked = (new SnapshotPhpPlatform($this->platform, $this->profile !== null))->check($root, $lock, $packages);
+        $platformChecked = (new SnapshotPhpPlatform($platform, $complete))->check($root, $lock, $packages, $phpVersions, $targetMinor);
         $unverified = [];
         if ($targetMinor === null) {
             $unverified[] = 'Set MAGELENS_SNAPSHOT_TARGET_PHP to the MageLens generation runtime version and rerun.';
-        } elseif (($versions[$targetMinor]['lintPhp'] ?? null) !== $this->target) {
+        } elseif (self::release($versions[$targetMinor]['lintPhp'] ?? '') !== $this->target) {
             $unverified[] = 'Exact target compile coverage requires its PHP patch version. Set MAGELENS_SNAPSHOT_LINT_PHP '
                 . 'to its trusted local executable and rerun.';
         }
         return [
             'exporterPhp' => PHP_VERSION,
             'targetPhp' => $this->target,
-            'targetPhpSource' => $this->profile['release'] ?? ($this->target === null ? null : 'MAGELENS_SNAPSHOT_TARGET_PHP'),
+            'targetPhpSource' => $this->target === null ? null
+                : (getenv('MAGELENS_SNAPSHOT_TARGET_PHP') ? 'MAGELENS_SNAPSHOT_TARGET_PHP' : 'PHP_VERSION'),
             'source' => [
                 'files' => count($files),
                 'versions' => $versions,
                 'unverified' => $unverified,
             ],
             'platform' => [
-                'profile' => $this->profile,
-                'completeExtensionInventory' => $this->profile !== null,
+                'profile' => $profile,
+                'completeExtensionInventory' => $complete,
+                'versions' => $platformChecked['versions'],
                 'checked' => $platformChecked['checked'],
                 'unverified' => $platformChecked['unverified'],
             ],
@@ -429,7 +504,7 @@ final class SnapshotPhpPlatform
         $this->parser = new VersionParser();
     }
 
-    public function check(array $root, array $lock, array $packages): array
+    public function check(array $root, array $lock, array $packages, array $phpVersions, ?string $targetMinor): array
     {
         foreach ([$root, ...array_values($packages)] as $package) {
             foreach (['provide', 'replace'] as $kind) {
@@ -439,6 +514,10 @@ final class SnapshotPhpPlatform
                     }
                 }
             }
+        }
+        $versions = [];
+        foreach ($phpVersions as $minor => $version) {
+            $versions[$minor] = ['php' => $version, 'checked' => 0, 'unverified' => 0, 'status' => 'not-required'];
         }
         $checked = $unverified = 0;
         $findings = [];
@@ -451,38 +530,53 @@ final class SnapshotPhpPlatform
                         continue;
                     }
                     $platform = strtolower($name);
-                    $result = $this->evaluate($platform, $constraint, $kind === 'conflict');
-                    if ($result === null) {
-                        $unverified++;
-                    } else {
-                        $checked++;
+                    $parsed = $this->constraint($constraint);
+                    $candidates = $platform === 'php' ? $phpVersions : ['' => $this->available($platform)];
+                    foreach ($candidates as $minor => $available) {
+                        $result = $this->evaluate($platform, $parsed, $kind === 'conflict', $available);
+                        $selected = $minor === '' || $minor === $targetMinor;
+                        if ($selected) {
+                            if ($result === null) {
+                                $unverified++;
+                            } else {
+                                $checked++;
+                            }
+                        }
+                        if ($minor !== '') {
+                            $versions[$minor][$result === null ? 'unverified' : 'checked']++;
+                            $versions[$minor]['status'] = match (true) {
+                                $result === false, $versions[$minor]['status'] === 'failed' => 'failed',
+                                $versions[$minor]['unverified'] > 0 => 'unverified',
+                                default => 'passed',
+                            };
+                        }
+                        if ($result === true) {
+                            continue;
+                        }
+                        $row = [
+                            'rule' => $kind === 'require' ? 'platform-requirement' : 'platform-conflict',
+                            'severity' => $result === null ? 'unverified' : ($selected ? 'blocker' : 'warning'),
+                            'path' => $path,
+                            'platform' => $platform,
+                            'correction' => $result === false
+                                ? 'Review this Composer constraint. Use a compatible package or generation runtime.'
+                                : 'Verify this constraint with Composer on the generation runtime and supply known extension versions.',
+                        ];
+                        if ($minor !== '') {
+                            $row['phpVersions'] = [$minor];
+                        }
+                        if ($available !== null) {
+                            $row['available'] = $available;
+                        }
+                        if ($package !== null && preg_match('~\A[a-z0-9_.-]+/[a-z0-9_.-]+\z~iD', $package)) {
+                            $row['package'] = $package;
+                        }
+                        $findings[] = $row;
                     }
-                    if ($result === true) {
-                        continue;
-                    }
-                    $correction = $result === false
-                        ? 'Review this Composer constraint. Use a compatible package or ask MageLens for a compatible runtime.'
-                        : 'Verify this constraint with Composer on the MageLens runtime. Supply the target PHP version '
-                            . 'and any known extension versions, then rerun the export.';
-                    $row = [
-                        'rule' => $kind === 'require' ? 'platform-requirement' : 'platform-conflict',
-                        'severity' => $result === false ? 'blocker' : 'unverified',
-                        'path' => $path,
-                        'platform' => $platform,
-                        'correction' => $correction,
-                    ];
-                    $available = $this->available($platform);
-                    if ($available !== null) {
-                        $row['available'] = $available;
-                    }
-                    if ($package !== null && preg_match('~\A[a-z0-9_.-]+/[a-z0-9_.-]+\z~iD', $package)) {
-                        $row['package'] = $package;
-                    }
-                    $findings[] = $row;
                 }
             }
         }
-        return ['checked' => $checked, 'unverified' => $unverified, 'findings' => $findings];
+        return compact('checked', 'unverified', 'versions', 'findings');
     }
 
     private function available(string $name): string|bool|null
@@ -490,13 +584,11 @@ final class SnapshotPhpPlatform
         return $this->platform[$name] ?? ($this->completeExtensions && str_starts_with($name, 'ext-') ? false : null);
     }
 
-    private function evaluate(string $name, mixed $rawConstraint, bool $conflict): ?bool
+    private function evaluate(string $name, ?ConstraintInterface $constraint, bool $conflict, string|bool|null $available): ?bool
     {
-        $constraint = $this->constraint($rawConstraint);
         if ($constraint === null) {
             return null;
         }
-        $available = $this->available($name);
         try {
             if (is_string($available)) {
                 $matches = $constraint->matches(new Constraint('==', $this->parser->normalize($available)));

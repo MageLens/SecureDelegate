@@ -59,11 +59,13 @@ Unresolved findings block publication and produce a redacted `findings.json` ins
 
 ## PHP compatibility before export
 
-The PHAR checks every final staged `.php` and `.phtml` file under `app/code` with bundled PHP 8.3, 8.4, 8.5 and 8.6 linters. This covers masked files and classes the storefront probes never load. Each linter compiles files with all diagnostic levels enabled. The report gives a separate result and the exact lint version for each PHP line. Syntax errors and source diagnostics that Magento raises as exceptions block publication for the selected target. Other PHP versions' results show which versions require changes. [PHP CLI lint](https://www.php.net/releases/8.3/en.php) · [Mage-OS error handler](https://github.com/mage-os/mageos-magento2/blob/4.0.0/lib/internal/Magento/Framework/App/ErrorHandler.php)
+By default, SecureDelegate requests the exact release of the PHP CLI running the exporter for code generation. Run the exporter with the same stable PHP version as your storefront. The archive's `magelens-snapshot.json` records the full CLI version in `phpVersion`. When the requested release differs from that string, `targetPhp` gives the exact major, minor and patch version. For example, a CLI reporting `8.4.27-1ubuntu1` requests `8.4.27`.
 
-The check evaluates root and locked production Composer platform requirements and conflicts using the target version and inventory. Extensions absent from the bundled complete inventory are treated as missing unless satisfied by a production package that provides or replaces the extension. The check runs offline, reads staged metadata directly and ignores `config.platform` overrides. [Composer platform requirements](https://getcomposer.org/doc/articles/composer-platform-dependencies.md)
+If your storefront uses another release, set `MAGELENS_SNAPSHOT_TARGET_PHP` to that exact version. When the PHAR lacks a matching linter, set `MAGELENS_SNAPSHOT_LINT_PHP` to a trusted absolute PHP CLI path outside Magento. Custom PHP source requires an exact match for the selected release. Set the target to `unknown` to let source diagnostics on any checked PHP version block publication. This leaves the CLI version in the archive.
 
-The default target is the MageLens v1.10.0 Linux x86-64 release image running PHP 8.4.28. Set `MAGELENS_SNAPSHOT_TARGET_PHP` to the exact version for a different generation runtime, or to `unknown` when you have no applicable profile. With an unknown target, every checked PHP version can block publication. If the selected PHP line was linted on a different patch release, the report marks exact target coverage unverified. Set `MAGELENS_SNAPSHOT_LINT_PHP` to a trusted absolute CLI path outside Magento to use that binary for its version line. [MageLens v1.10.0 release](https://github.com/MageLens/MageLens/releases/tag/v1.10.0)
+The PHAR checks every final staged `.php` and `.phtml` file under `app/code` on PHP 8.3, 8.4, 8.5 and 8.6. It uses the running CLI for its exact release and bundled linters for the other versions. This covers masked files and classes the storefront probes never load. Each linter compiles files with all diagnostic levels enabled. The report gives a separate result and the exact lint version for each PHP line. Syntax errors and source diagnostics that Magento raises as exceptions block publication for the selected target. Other PHP versions' results show which versions require changes. [PHP CLI lint](https://www.php.net/releases/8.3/en.php) · [Mage-OS error handler](https://github.com/mage-os/mageos-magento2/blob/4.0.0/lib/internal/Magento/Framework/App/ErrorHandler.php)
+
+The check evaluates root and locked production Composer PHP requirements and conflicts across all four versions. Extension checks use the selected target's inventory. The [MageLens v1.10.0 release](https://github.com/MageLens/MageLens/releases/tag/v1.10.0) provides the bundled PHP 8.4.28 inventory. For other detected CLI releases, SecureDelegate uses the loaded extensions. Extensions absent from a complete inventory are treated as missing unless satisfied by a production package that provides or replaces the extension. The check runs offline, reads staged metadata directly and ignores `config.platform` overrides. [Composer platform requirements](https://getcomposer.org/doc/articles/composer-platform-dependencies.md)
 
 If MageLens provides a custom extension inventory, pass it in `MAGELENS_SNAPSHOT_TARGET_EXTENSIONS` as a JSON object keyed by extension name without the `ext-` prefix. Use a version string for a known version, `true` for presence with an unknown version, and `false` for absence. Missing entries in a custom profile are unverified. SecureDelegate maintains the bundled profile in `magelens-php-platform.json` using `composer show --platform --format=json` from the published release image.
 
@@ -86,7 +88,7 @@ umask 077
 php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;' > /private/snapshot.key
 ```
 
-From the Magento root, run the usual export command with `--preview-names` and redirect the private key from disk. The preview scans both inventories, validates the masked configuration and Composer data, and prints each rule's alias and replacement counts.
+From the Magento root, run the usual export command with `--preview-names` and redirect the private key from disk. The preview scans both inventories, prints each rule's alias and replacement counts, and runs the same PHP and Composer checks as export.
 
 ```sh
 php "$phar" default /path/to/new-snapshot \
@@ -106,7 +108,7 @@ Matching applies to literal occurrences in filenames and in supported UTF-8 sour
 
 ## Restore locally
 
-Both restore commands require the original gzip-compressed TAR snapshot, its recovery file and the original key. To restore a Cypress or Playwright suite, also supply the reviewed generated kit ZIP. Each command writes to a new directory for inspection and leaves the input archives intact.
+Both restore commands require the original gzip-compressed TAR snapshot, its recovery file and the original key. The recovery file records the selected PHP release so restore can check changed PHP files with the same parser. If you used a separate CLI for export, keep it available through `MAGELENS_SNAPSHOT_LINT_PHP`. To restore a Cypress or Playwright suite, also supply the reviewed generated kit ZIP. Each command writes to a new directory for inspection and leaves the input archives intact.
 
 ```sh
 php "$phar" restore-snapshot /private/snapshot.recovery \

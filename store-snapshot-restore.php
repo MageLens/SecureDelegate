@@ -19,7 +19,9 @@ final class SnapshotRestore
         $output = snapshotNewPath($arguments[array_key_last($arguments)]);
         $key = SnapshotNames::key();
         try {
-            [$names, $digest] = SnapshotNames::open($mapping, $key);
+            [$names, $digest, $targetPhp] = SnapshotNames::open($mapping, $key);
+            // Older recovery files predate the target field.
+            $targetPhp ??= SnapshotPhpCompatibility::targetPhp();
         } finally {
             sodium_memzero($key);
         }
@@ -45,9 +47,9 @@ final class SnapshotRestore
             if ($kit) {
                 $copy = $stage . '/kit';
                 self::copyArchive($arguments[4], $copy, SnapshotTar::MAX_BYTES);
-                self::unpackKit($copy, $names, $result, $reviewed, $digest);
+                self::unpackKit($copy, $names, $result, $reviewed, $digest, $targetPhp);
             } else {
-                self::restoreEntries(SnapshotTar::entries($reviewed), $names, $result, 'composer.lock');
+                self::restoreEntries(SnapshotTar::entries($reviewed), $names, $result, 'composer.lock', $targetPhp);
             }
             publishSnapshotDirectory($result, $output);
         } finally {
@@ -159,7 +161,7 @@ final class SnapshotRestore
         return $zip;
     }
 
-    private static function unpackKit(string $archive, SnapshotNames $names, string $result, string $snapshot, string $digest): void
+    private static function unpackKit(string $archive, SnapshotNames $names, string $result, string $snapshot, string $digest, ?string $targetPhp): void
     {
         $zip = self::openZip($archive);
         try {
@@ -167,7 +169,7 @@ final class SnapshotRestore
             $kit = self::readKit($zip, $digest);
             self::verifyKitSnapshot($snapshot, $bundlesComposer ? $zip : null);
             unlink($snapshot);
-            self::restoreEntries(self::zipEntries($zip), $names, $result, $bundlesComposer ? 'src/composer.lock' : null, $kit);
+            self::restoreEntries(self::zipEntries($zip), $names, $result, $bundlesComposer ? 'src/composer.lock' : null, $targetPhp, $kit);
             $kit->finish($result, $names);
         } finally {
             $zip->close();
@@ -228,11 +230,13 @@ final class SnapshotRestore
     }
 
     private static function restoreEntries(iterable $entries, SnapshotNames $names, string $result, ?string $lockPath,
-        ?SnapshotRestoredKit $kit = null): void
+        ?string $targetPhp, ?SnapshotRestoredKit $kit = null): void
     {
         $inputPaths = new SnapshotPortablePaths();
         $outputPaths = new SnapshotPortablePaths();
         $kit?->reservePaths($outputPaths);
+        $payload = dirname($result) . '/payload';
+        $phpEntries = [];
         $seen = [];
         foreach ($entries as ['path' => $originalPath, 'contents' => $contents, 'mode' => $mode, 'directory' => $directory]) {
             if (isset($seen[$originalPath])) {
@@ -259,7 +263,18 @@ final class SnapshotRestore
             if (!$directory && (file_put_contents($target, $bytes) !== strlen($bytes) || !chmod($target, $mode))) {
                 throw new SnapshotError('Cannot write a restored file.');
             }
+            if (!$directory && $bytes !== $originalBytes && SnapshotNames::phpPath($path)) {
+                $id = count($phpEntries) + 1;
+                if (($id === 1 && !mkdir($payload, 0700)) || !link($target, $payload . '/' . $id)) {
+                    throw new SnapshotError('Cannot stage restored PHP for syntax checks.');
+                }
+                $phpEntries[$id] = ['path' => $path];
+            }
             unset($originalBytes, $bytes);
+        }
+        if ($phpEntries !== []) {
+            $php = new SnapshotPhpCompatibility($payload, $phpEntries, getcwd() ?: '/', $targetPhp, targetOnly: true);
+            $php->validateSyntax(array_keys($phpEntries));
         }
     }
 }
