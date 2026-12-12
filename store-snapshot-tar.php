@@ -1,0 +1,186 @@
+<?php
+/*
+ * Copyright (c)  MageLens
+ */
+
+declare(strict_types=1);
+
+final class SnapshotTar
+{
+    public const MAX_ENTRIES = 150_000;
+    public const MAX_FILE = 24_000_000;
+    public const MAX_BYTES = 2_000_000_000;
+
+    private const BLOCK = 512;
+    private const MAX_PATH = 480;
+    private const USTAR = "ustar\0" . '00';
+    private const GNU = "ustar  \0";
+    private const LONG_NAME = '././@LongLink';
+    // Each file can use four blocks for its header, padding and GNU long name. Allow a final tar record.
+    public const MAX_ARCHIVE_BYTES = PHP_INT_SIZE >= 8
+        ? self::MAX_BYTES + self::MAX_ENTRIES * 4 * self::BLOCK + 10_240 : PHP_INT_MAX - 1;
+
+    public static function create(string $archive, string $payload, array $entries): void
+    {
+        $target = fopen($archive, 'xb');
+        if ($target === false) {
+            throw new SnapshotError('Cannot create the snapshot TAR.');
+        }
+        try {
+            foreach ($entries as $id => $entry) {
+                $path = $entry['path'];
+                if (strlen($path) > 100) {
+                    // GNU long names preserve the full portable path, including a basename over 100 bytes.
+                    $name = $path . "\0";
+                    self::write($target, self::header(self::LONG_NAME, 0644, strlen($name), 'L') . str_pad($name, self::BLOCK, "\0"));
+                    $path = substr($path, 0, 100);
+                }
+                self::write($target, self::header($path, $entry['mode'], $entry['bytes'], '0'));
+                $source = fopen("$payload/$id", 'rb');
+                if ($source === false) {
+                    throw new SnapshotError('Cannot read staged input for the snapshot TAR.');
+                }
+                try {
+                    if (stream_copy_to_stream($source, $target, $entry['bytes'] + 1) !== $entry['bytes']) {
+                        throw new SnapshotError('Cannot copy the verified input to the snapshot TAR.');
+                    }
+                } finally {
+                    fclose($source);
+                }
+                self::write($target, str_repeat("\0", self::padding($entry['bytes'])));
+            }
+            self::write($target, str_repeat("\0", 2 * self::BLOCK));
+            if (!fflush($target)) {
+                throw new SnapshotError('Cannot finish the snapshot TAR.');
+            }
+        } finally {
+            fclose($target);
+        }
+    }
+
+    private static function header(string $name, int $mode, int $size, string $type): string
+    {
+        // Store numeric root ownership and a fixed timestamp without recording build host metadata.
+        $header = str_pad($name, 100, "\0") . sprintf("%07o\0%07o\0%07o\0%011o\0%011o\0", $mode, 0, 0, $size, 315532800)
+            . '        ' . $type . str_repeat("\0", 100) . self::USTAR;
+        return str_pad(substr_replace($header, sprintf("%06o\0 ", self::checksum($header)), 148, 8), self::BLOCK, "\0");
+    }
+
+    private static function checksum(string $header): int
+    {
+        return array_sum(unpack('C*', substr_replace($header, '        ', 148, 8)));
+    }
+
+    private static function padding(int $size): int
+    {
+        return (self::BLOCK - $size % self::BLOCK) % self::BLOCK;
+    }
+
+    private static function write($stream, string $bytes): void
+    {
+        if (fwrite($stream, $bytes) !== strlen($bytes)) {
+            throw new SnapshotError('Cannot write the snapshot TAR.');
+        }
+    }
+
+    /**
+     * Read regular files and directories without extracting any archive paths.
+     * @return Generator<array{path: string, bytes: string, mode: int, directory: bool}>
+     */
+    public static function entries(string $archive): Generator
+    {
+        $stream = fopen($archive, 'rb');
+        if ($stream === false) {
+            throw new SnapshotError('Cannot open the snapshot TAR.');
+        }
+        try {
+            $longName = null;
+            $count = $total = 0;
+            $end = str_repeat("\0", self::BLOCK);
+            while (($header = self::read($stream, self::BLOCK)) !== $end) {
+                $format = substr($header, 257, 8);
+                if (!in_array($format, [self::USTAR, self::GNU], true)
+                    || self::checksum($header) !== self::octal(substr($header, 148, 8))) {
+                    throw new SnapshotError('The snapshot TAR contains an invalid header.');
+                }
+                $size = self::octal(substr($header, 124, 12));
+                $type = $header[156];
+                $name = self::field(substr($header, 0, 100));
+                if ($type === 'L') {
+                    if ($longName !== null || $name !== self::LONG_NAME || $size < 2 || $size > self::MAX_PATH + 1) {
+                        throw new SnapshotError('The snapshot TAR contains an invalid long path.');
+                    }
+                    $bytes = self::readBody($stream, $size);
+                    $longName = self::field($bytes);
+                    if (strlen($longName) !== $size - 1) {
+                        throw new SnapshotError('The snapshot TAR contains an invalid long path.');
+                    }
+                    continue;
+                }
+                $directory = $type === '5';
+                if ((!in_array($type, ['0', "\0"], true) && !$directory) || ($directory && $size !== 0)) {
+                    throw new SnapshotError('The snapshot TAR contains a link, special file or invalid directory.');
+                }
+                if (++$count > self::MAX_ENTRIES || $size > self::MAX_FILE || ($total += $size) > self::MAX_BYTES) {
+                    throw new SnapshotError('The snapshot TAR exceeds the supported bounds.');
+                }
+                $prefix = $format === self::USTAR ? self::field(substr($header, 345, 155)) : '';
+                $path = $longName ?? ($prefix === '' ? $name : "$prefix/$name");
+                $longName = null;
+                if ($directory && str_ends_with($path, '/')) {
+                    $path = substr($path, 0, -1);
+                }
+                yield ['path' => $path, 'bytes' => self::readBody($stream, $size),
+                    'mode' => self::octal(substr($header, 100, 8)), 'directory' => $directory];
+            }
+            if ($count === 0 || $longName !== null || self::read($stream, self::BLOCK) !== $end) {
+                throw new SnapshotError('The snapshot TAR is empty or has an invalid end marker.');
+            }
+            while (!feof($stream)) {
+                $padding = fread($stream, 8192);
+                if ($padding === false || strspn($padding, "\0") !== strlen($padding)) {
+                    throw new SnapshotError('The snapshot TAR has invalid trailing data.');
+                }
+            }
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    private static function octal(string $field): int
+    {
+        $value = trim($field, " \0");
+        if ($value === '' || strspn($value, '01234567') !== strlen($value)) {
+            throw new SnapshotError('The snapshot TAR contains invalid numeric metadata.');
+        }
+        $number = octdec($value);
+        if ($number > PHP_INT_MAX) {
+            throw new SnapshotError('The snapshot TAR exceeds the supported bounds.');
+        }
+        return (int) $number;
+    }
+
+    private static function field(string $bytes): string
+    {
+        return substr($bytes, 0, strcspn($bytes, "\0"));
+    }
+
+    private static function readBody($stream, int $size): string
+    {
+        $bytes = self::read($stream, $size);
+        $padding = self::padding($size);
+        if (self::read($stream, $padding) !== str_repeat("\0", $padding)) {
+            throw new SnapshotError('The snapshot TAR contains invalid entry padding.');
+        }
+        return $bytes;
+    }
+
+    private static function read($stream, int $size): string
+    {
+        $bytes = $size === 0 ? '' : stream_get_contents($stream, $size);
+        if ($bytes === false || strlen($bytes) !== $size) {
+            throw new SnapshotError('The snapshot TAR is truncated.');
+        }
+        return $bytes;
+    }
+}

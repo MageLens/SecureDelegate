@@ -13,6 +13,7 @@ if (PHP_SAPI !== 'cli') {
 final class SnapshotError extends RuntimeException {}
 require __DIR__ . '/store-snapshot-config.php';
 require __DIR__ . '/store-snapshot-mageos.php';
+require __DIR__ . '/store-snapshot-tar.php';
 
 final class StoreSnapshot
 {
@@ -38,9 +39,6 @@ final class StoreSnapshot
         'woff' => ['font/woff', 'application/font-woff'], 'woff2' => ['font/woff2'],
         'eot' => ['application/vnd.ms-fontobject'],
     ];
-    private const MAX_ENTRIES = 150_000;
-    private const MAX_FILE = 24_000_000;
-    private const MAX_BYTES = 2_000_000_000;
 
     private array $entries = [];
     private array $omissions = [];
@@ -175,7 +173,7 @@ final class StoreSnapshot
             clearstatcache(true);
             if (!preg_match('~\A[A-Za-z0-9_@.+(), !\[\]$=-]{1,200}\z~D', $part)
                 || preg_match('~(?:[. ]\z|\A(?:aux|con|nul|prn|com[1-9]|lpt[1-9])(?:\.|\z))~iD', $part)) {
-                throw new SnapshotError('A source path cannot be safely represented in a portable ZIP.');
+                throw new SnapshotError('A source path cannot be safely represented in a portable archive.');
             }
             $path .= '/' . $part;
             $info = @lstat($path);
@@ -219,7 +217,7 @@ final class StoreSnapshot
 
     private function read(string $path, array $info): string
     {
-        if (($info['mode'] & 0170000) !== 0100000 || $info['size'] > self::MAX_FILE) {
+        if (($info['mode'] & 0170000) !== 0100000 || $info['size'] > SnapshotTar::MAX_FILE) {
             throw new SnapshotError('A selected Magento file exceeds the file limit or is unreadable.');
         }
         $handle = @fopen($this->root . '/' . $path, 'rb');
@@ -229,7 +227,7 @@ final class StoreSnapshot
         try {
             $before = fstat($handle);
             $bytes = self::sameFile($info, $before)
-                ? stream_get_contents($handle, self::MAX_FILE + 1) : false;
+                ? stream_get_contents($handle, SnapshotTar::MAX_FILE + 1) : false;
             if ($bytes === false || strlen($bytes) !== $info['size'] || !self::sameFile($info, fstat($handle))
                 || !self::sameFile($info, $this->inspect($path, true))) {
                 throw new SnapshotError('A selected Magento file changed during export. Use a stable build.');
@@ -301,9 +299,9 @@ REGEX;
         $id = count($this->entries) + 1;
         $this->bytes += strlen($bytes);
         $lower = strtolower($path);
-        if ($id > self::MAX_ENTRIES || $this->bytes > self::MAX_BYTES || strlen($path) > 480
+        if ($id > SnapshotTar::MAX_ENTRIES || $this->bytes > SnapshotTar::MAX_BYTES || strlen($path) > 480
             || isset($this->caseInsensitivePaths[$lower])) {
-            throw new SnapshotError('The selected source exceeds snapshot limits or contains conflicting ZIP paths.');
+            throw new SnapshotError('The selected source exceeds snapshot limits or contains conflicting archive paths.');
         }
         $this->caseInsensitivePaths[$lower] = $id;
         $mode = ($permissions & 0111) ? 0755 : 0644;
@@ -361,7 +359,7 @@ REGEX;
         if ($info === null) {
             return;
         }
-        if (++$this->visited > self::MAX_ENTRIES * 2 || $depth > 32) {
+        if (++$this->visited > SnapshotTar::MAX_ENTRIES * 2 || $depth > 32) {
             throw new SnapshotError('The selected source exceeds traversal limits.');
         }
         $kind = $info['mode'] & 0170000;
@@ -532,42 +530,29 @@ REGEX;
 
     private function archive(array $receipt): void
     {
-        $archive = $this->work . '/result/snapshot.zip';
-        $zip = new ZipArchive();
-        if ($zip->open($archive, ZipArchive::CREATE | ZipArchive::EXCL) !== true) {
-            throw new SnapshotError('Cannot create the snapshot ZIP.');
-        }
-        foreach ($this->entries as $id => $entry) {
-            if (!$zip->addFile($this->work . '/payload/' . $id, $entry['path'])
-                || !$zip->setExternalAttributesName($entry['path'], ZipArchive::OPSYS_UNIX, (0100000 | $entry['mode']) << 16)
-                || !$zip->setMtimeName($entry['path'], 315532800)) {
-                throw new SnapshotError('Cannot add a verified input to the ZIP.');
+        removeSnapshotStage($this->work . '/scan');
+        $archive = $this->work . '/result/snapshot.tar';
+        SnapshotTar::create($archive, $this->work . '/payload', $this->entries);
+        $count = 0;
+        foreach (SnapshotTar::entries($archive) as $archived) {
+            $entry = $this->entries[++$count] ?? null;
+            if ($entry === null || $archived['directory'] || $archived['path'] !== $entry['path'] || $archived['mode'] !== $entry['mode']) {
+                throw new SnapshotError('The finished TAR inventory differs from the scanned inventory.');
+            }
+            if (strlen($archived['bytes']) !== $entry['bytes'] || hash('sha256', $archived['bytes']) !== $entry['sha256']) {
+                throw new SnapshotError('The finished TAR bytes differ from the scanned files.');
             }
         }
-        if (!$zip->close() || $zip->open($archive, ZipArchive::RDONLY | ZipArchive::CHECKCONS) !== true
-            || $zip->numFiles !== count($this->entries)) {
-            throw new SnapshotError('Cannot verify the finished ZIP structure.');
+        if ($count !== count($this->entries)) {
+            throw new SnapshotError('The finished TAR inventory differs from the scanned inventory.');
         }
-        foreach ($this->entries as $id => $entry) {
-            $stream = $zip->getStreamIndex($id - 1);
-            if ($zip->getNameIndex($id - 1) !== $entry['path'] || $stream === false) {
-                throw new SnapshotError('The finished ZIP inventory differs from the scanned inventory.');
-            }
-            $digest = hash_init('sha256');
-            $size = hash_update_stream($digest, $stream);
-            fclose($stream);
-            if ($size !== $entry['bytes'] || hash_final($digest) !== $entry['sha256']) {
-                throw new SnapshotError('The finished ZIP bytes differ from the scanned files.');
-            }
-        }
-        $zip->close();
         $digest = hash_file('sha256', $archive);
         if ($digest === false) {
-            throw new SnapshotError('Cannot hash the finished ZIP.');
+            throw new SnapshotError('Cannot hash the finished TAR.');
         }
-        $this->write('result/snapshot.zip.sha256', $digest . "  snapshot.zip\n");
+        $this->write('result/snapshot.tar.sha256', $digest . "  snapshot.tar\n");
         $manifest = [...$receipt,
-            'zipSha256' => $digest, 'zipBytes' => filesize($archive), 'expandedBytes' => $this->bytes,
+            'tarSha256' => $digest, 'tarBytes' => filesize($archive), 'expandedBytes' => $this->bytes,
             'files' => array_values($this->entries)];
         if ($this->omissions !== []) {
             $manifest['omissions'] = $this->omissions;
@@ -1013,10 +998,10 @@ function snapshotMain(array $arguments): void
     }
     $store = $automatic ? null : $arguments[1];
     $destination = $automatic ? snapshotAutomaticOutput($root) : $arguments[2];
-    if (PHP_VERSION_ID < 80300 || PHP_VERSION_ID >= 80700 || !class_exists(ZipArchive::class)
+    if (PHP_VERSION_ID < 80300 || PHP_VERSION_ID >= 80700
         || !class_exists(finfo::class) || !function_exists('curl_init') || !defined('CURLOPT_PROTOCOLS_STR')
         || !function_exists('token_get_all') || !function_exists('proc_open')) {
-        throw new SnapshotError('Use PHP CLI 8.3–8.6 with curl, fileinfo, tokenizer, zip and proc_open enabled.');
+        throw new SnapshotError('Use PHP CLI 8.3–8.6 with curl, fileinfo, tokenizer and proc_open enabled.');
     }
     $output = snapshotNewPath($destination);
     $parent = dirname($output);
@@ -1058,9 +1043,9 @@ function snapshotMain(array $arguments): void
             return;
         }
         if ($mapping !== null) {
-            $digest = hash_file('sha256', $result . '/snapshot.zip');
+            $digest = hash_file('sha256', $result . '/snapshot.tar');
             if ($digest === false) {
-                throw new SnapshotError('Cannot bind the recovery mapping to the reviewed ZIP.');
+                throw new SnapshotError('Cannot bind the recovery mapping to the reviewed TAR.');
             }
             $names->seal($mapping, $key, $digest);
             $sealed = true;
@@ -1076,7 +1061,7 @@ function snapshotMain(array $arguments): void
         }
         removeSnapshotStage($stage);
     }
-    fwrite(STDOUT, "Review $output/snapshot.zip before sharing. See manifest.json and snapshot.zip.sha256.\n");
+    fwrite(STDOUT, "Review $output/snapshot.tar before sharing. See manifest.json and snapshot.tar.sha256.\n");
 }
 
 ini_set('display_errors', '0');

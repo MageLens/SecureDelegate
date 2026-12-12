@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -27,6 +28,11 @@ EXPORTER = [PHP, str(Path(PHAR).resolve() if PHAR else COLLECTOR)]
 CANARY = 'DEMO_SNAPSHOT_EXCLUSION_80791'
 
 
+def read_tar_file(archive, path):
+    with archive.extractfile(path) as entry:
+        return entry.read()
+
+
 class Storefront(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
@@ -44,7 +50,7 @@ class Storefront(BaseHTTPRequestHandler):
         pass
 
 
-@unittest.skipUnless(PHP and SCANNER, 'Requires PHP CLI with curl and zip, and Gitleaks')
+@unittest.skipUnless(PHP and SCANNER, 'Requires PHP CLI with curl and Gitleaks')
 class SnapshotTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='securedelegate fixture ')
@@ -195,12 +201,12 @@ INSERT INTO {prefix}url_rewrite VALUES ('product', 12, 7, 'product.html'),
         self.assertEqual(self.server.requests, list(pages))
         output = next(self.root.parent.glob('securedelegate-*')) if PHAR else self.output
         self.assertEqual(output.stat().st_mode & 0o777, 0o700)
-        self.assertIn(str(output / 'snapshot.zip'), result.stdout)
-        with zipfile.ZipFile(output / 'snapshot.zip') as archive:
-            receipt = json.loads(archive.read('magelens-snapshot.json'))
+        self.assertIn(str(output / 'snapshot.tar'), result.stdout)
+        with tarfile.open(output / 'snapshot.tar', 'r:') as archive:
+            receipt = json.loads(read_tar_file(archive, 'magelens-snapshot.json'))
             self.assertEqual(receipt['storeCode'], 'default')
             self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
-            self.assertNotIn('app/etc/env.php', archive.namelist())
+            self.assertNotIn('app/etc/env.php', archive.getnames())
         self.assertNotIn(CANARY, result.stdout + result.stderr)
 
         schema.write_text(f"INSERT INTO {prefix}url_rewrite VALUES "
@@ -215,8 +221,8 @@ INSERT INTO {prefix}url_rewrite VALUES ('product', 12, 7, 'product.html'),
                                 text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.requests, list(pages))
-        with zipfile.ZipFile(fallback_output / 'snapshot.zip') as archive:
-            self.assertIn(b"'store_id' => 7", archive.read('app/etc/config.php'))
+        with tarfile.open(fallback_output / 'snapshot.tar', 'r:') as archive:
+            self.assertIn(b"'store_id' => 7", read_tar_file(archive, 'app/etc/config.php'))
 
     @unittest.skipUnless(MYSQL_HOST, 'Requires the isolated storefront MySQL fixture')
     def test_shared_base_urls_require_identity_for_each_unscoped_probe(self):
@@ -243,8 +249,8 @@ INSERT INTO {prefix}catalog_category_entity_int VALUES (5, 3, 8, 1), (6, 3, 8, 0
         self.server.evidence[pages[2]] = [('X-MageLens-Store-Code', 'preview')]
         result = self.discover_export(store='preview')
         self.assertEqual(result.returncode, 0, result.stderr)
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as archive:
-            self.assertEqual(json.loads(archive.read('magelens-snapshot.json'))['storeCode'], 'preview')
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+            self.assertEqual(json.loads(read_tar_file(archive, 'magelens-snapshot.json'))['storeCode'], 'preview')
 
         self.output = self.output.with_name('scoped-export')
         schema.write_text(f"INSERT INTO {prefix}core_config_data VALUES "
@@ -289,8 +295,8 @@ INSERT INTO {prefix}core_config_data VALUES ('default', 0, 'web/url/use_store', 
         self.server.evidence[scoped_pages[2]] = [('X-MageLens-Store-Code', 'default'), ('X-MageLens-Page-Type', 'plp')]
         result = self.discover_export(home=override)
         self.assertEqual(result.returncode, 0, result.stderr)
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as archive:
-            receipt = json.loads(archive.read('magelens-snapshot.json'))
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+            receipt = json.loads(read_tar_file(archive, 'magelens-snapshot.json'))
             self.assertEqual(receipt['storefrontChecks'], {
                 page: {'storeCode': 'default', 'pageType': page} for page in ('homepage', 'pdp', 'plp')
             })
@@ -417,24 +423,24 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertNotIn('acmeline', (result.stdout + result.stderr).lower())
         self.assertEqual(mapping.stat().st_mode & 0o777, 0o600)
         self.assertNotIn(b'Acmeline', mapping.read_bytes())
-        archive = self.output / 'snapshot.zip'
+        archive = self.output / 'snapshot.tar'
         manifest = self.output / 'manifest.json'
         self.assertNotIn('acmeline', manifest.read_text().lower())
         self.assertEqual(sorted(path.name for path in self.output.iterdir()),
-                         ['manifest.json', 'snapshot.zip', 'snapshot.zip.sha256'])
+                         ['manifest.json', 'snapshot.tar', 'snapshot.tar.sha256'])
         masked = self.root.parent / 'masked-shop'
-        with zipfile.ZipFile(archive) as snapshot:
-            self.assertTrue(set(excluded).isdisjoint(snapshot.namelist()))
-            self.assertNotIn(names.name, snapshot.namelist())
-            self.assertNotIn(mapping.name, snapshot.namelist())
-            for path in snapshot.namelist():
+        with tarfile.open(archive, 'r:') as snapshot:
+            self.assertTrue(set(excluded).isdisjoint(snapshot.getnames()))
+            self.assertNotIn(names.name, snapshot.getnames())
+            self.assertNotIn(mapping.name, snapshot.getnames())
+            for path in snapshot.getnames():
                 self.assertNotIn('acmeline', path.lower())
-                content = snapshot.read(path)
+                content = read_tar_file(snapshot, path)
                 self.assertNotIn(b'acmeline', content.lower())
                 self.assertNotIn(CANARY.encode(), content)
                 self.assertNotIn(b'a1' * 32, content)
-            self.assertIn(f'app/code/{alias}/Badge/Block/{alias}.php', snapshot.namelist())
-            self.assertIn(f'vendor/{lower}/addon/registration.php', snapshot.namelist())
+            self.assertIn(f'app/code/{alias}/Badge/Block/{alias}.php', snapshot.getnames())
+            self.assertIn(f'vendor/{lower}/addon/registration.php', snapshot.getnames())
             snapshot.extractall(masked)
         boot = subprocess.run([PHP, str(masked / 'pub/index.php')], cwd=masked, text=True, capture_output=True)
         self.assertEqual(boot.returncode, 0, boot.stderr)
@@ -502,10 +508,10 @@ echo Acmeline\Badge\Block\Acmeline::html();
                 recovery = mapping.with_name(f'recovery-{include_policy}.sealed')
                 result = self.mask_export(names, recovery)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                archive = self.output / 'snapshot.zip'
-                with zipfile.ZipFile(archive) as snapshot:
-                    composer_bytes = snapshot.read('composer.json')
-                    lock_bytes = snapshot.read('composer.lock')
+                archive = self.output / 'snapshot.tar'
+                with tarfile.open(archive, 'r:') as snapshot:
+                    composer_bytes = read_tar_file(snapshot, 'composer.json')
+                    lock_bytes = read_tar_file(snapshot, 'composer.lock')
                     masked_composer = json.loads(composer_bytes)
                     masked_lock = json.loads(lock_bytes)
                     self.assertNotEqual(masked_composer['name'], composer['name'])
@@ -589,11 +595,11 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
         result = self.mask_export(names, mapping)
         self.assertEqual(result.returncode, 0, result.stderr)
-        first = self.output.rename(self.root.parent / 'first-export') / 'snapshot.zip'
+        first = self.output.rename(self.root.parent / 'first-export') / 'snapshot.tar'
         result = self.mask_export(names, self.root.parent / 'second.sealed', key='b2' * 32)
         self.assertEqual(result.returncode, 0, result.stderr)
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
-        second = self.output / 'snapshot.zip'
+        second = self.output / 'snapshot.tar'
         self.assertNotEqual(hashlib.sha256(first.read_bytes()).digest(), hashlib.sha256(second.read_bytes()).digest())
 
         output = self.root.parent / 'restored-tests'
@@ -623,7 +629,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
         exported = self.mask_export(names, mapping)
         self.assertEqual(exported.returncode, 0, exported.stderr)
-        archive = self.output / 'snapshot.zip'
+        archive = self.output / 'snapshot.tar'
         snapshot_bytes = archive.read_bytes()
         digest = hashlib.sha256(snapshot_bytes).hexdigest()
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', exported.stdout)[1].lower()
@@ -704,7 +710,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
                 self.assertEqual(archive.read_bytes(), snapshot_bytes)
 
     def test_restore_kit_preserves_snapshot_digest_containing_hex_alias(self):
-        archive = self.root.parent / 'snapshot.zip'
+        archive = self.root.parent / 'legacy-snapshot.zip'
         for number in range(32):
             with zipfile.ZipFile(archive, 'w') as bundle:
                 bundle.writestr(zipfile.ZipInfo('lib/README.md'), f'Synthetic snapshot fixture {number}\n')
@@ -720,6 +726,10 @@ echo Acmeline\Badge\Block\Acmeline::html();
                         "require $argv[1]; (new SnapshotNames([['name' => $argv[3], 'alias' => $argv[4]]]))"
                         "->seal($argv[2], hex2bin(str_repeat('a1', 32)), $argv[5]);",
                         str(COLLECTOR.with_name('store-snapshot-names.php')), str(mapping), name, alias, digest], check=True)
+        restored_source = self.root.parent / 'restored-legacy-snapshot'
+        result = self.restore('restore-snapshot', mapping, archive, restored_source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((restored_source / 'lib/README.md').is_file())
         kit = self.root.parent / 'kit.zip'
         with zipfile.ZipFile(kit, 'w') as bundle:
             self.write_kit_manifest(bundle, archive)
@@ -734,7 +744,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         names, mapping = self.masking_inputs()
         exported = self.mask_export(names, mapping)
         self.assertEqual(exported.returncode, 0, exported.stderr)
-        archive = self.output / 'snapshot.zip'
+        archive = self.output / 'snapshot.tar'
         source_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         path = 'playwright/e2e/badge.spec.js'
         old_body = b'// original spec\n'
@@ -770,7 +780,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
         exported = self.mask_export(names, mapping)
         self.assertEqual(exported.returncode, 0, exported.stderr)
-        archive = self.output / 'snapshot.zip'
+        archive = self.output / 'snapshot.tar'
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', exported.stdout)[1]
         source = f'src/app/code/{alias}/Badge/README.md'
         spec = f'playwright/e2e/{alias}.spec.js'
@@ -857,12 +867,12 @@ echo Acmeline\Badge\Block\Acmeline::html();
         result = self.mask_export(names, mapping, store='acmeline')
         self.assertEqual(result.returncode, 0, result.stderr)
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as snapshot:
-            receipt = json.loads(snapshot.read('magelens-snapshot.json'))
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+            receipt = json.loads(read_tar_file(snapshot, 'magelens-snapshot.json'))
             self.assertEqual(receipt['storeCode'], alias.lower())
             self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
             self.assertNotIn('storefrontChecks', receipt)
-            self.assertNotIn(b'acmeline', snapshot.read('app/etc/config.php'))
+            self.assertNotIn(b'acmeline', read_tar_file(snapshot, 'app/etc/config.php'))
 
     def test_masking_rejects_changes_to_supported_configuration_keys(self):
         names, mapping = self.masking_inputs([['checkmo']])
@@ -878,8 +888,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
         result = self.mask_export(names, mapping)
         self.assertEqual(result.returncode, 0, result.stderr)
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as snapshot:
-            config = snapshot.read(f'app/code/{alias}/Badge/etc/module.xml')
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+            config = read_tar_file(snapshot, f'app/code/{alias}/Badge/etc/module.xml')
             self.assertIn(f'{alias[:4]}{alias[4].upper()}{alias[5:]}_Badge'.encode(), config)
 
     def test_restore_rejects_wrong_keys_tampering_and_unreviewed_inputs(self):
@@ -887,7 +897,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
         result = self.mask_export(names, mapping)
         self.assertEqual(result.returncode, 0, result.stderr)
-        archive = self.output / 'snapshot.zip'
+        archive = self.output / 'snapshot.tar'
         restored = self.root.parent / 'restored'
         result = self.restore('restore-snapshot', self.root.parent / 'missing.sealed', archive, restored)
         self.assertIn('recovery file', result.stderr)
@@ -901,9 +911,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertIn('authenticate', result.stderr)
         self.assertFalse(restored.exists())
         mapping.write_bytes(sealed)
-        different = self.root.parent / 'different.zip'
-        with zipfile.ZipFile(different, 'w') as bundle:
-            bundle.writestr('tests/Avrzmilt.spec.js', '// Avrzmilt\n')
+        different = self.root.parent / 'different.tar'
+        different.write_bytes(archive.read_bytes() + b'modified')
         result = self.restore('restore-snapshot', mapping, different, restored)
         self.assertIn('does not match', result.stderr)
         self.assertFalse(restored.exists())
@@ -927,37 +936,62 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.requests, ['/', '/product.html', '/category.html'])
         manifest = json.loads((self.output / 'manifest.json').read_text())
-        archive = self.output / 'snapshot.zip'
+        archive = self.output / 'snapshot.tar'
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        self.assertEqual(manifest['zipSha256'], digest)
+        self.assertEqual(manifest['tarSha256'], digest)
+        self.assertEqual(manifest['tarBytes'], archive.stat().st_size)
         self.assertEqual(manifest['storeCode'], 'default')
         self.assertEqual(manifest['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
         self.assertNotIn('storefrontChecks', manifest)
-        self.assertEqual((self.output / 'snapshot.zip.sha256').read_text(), f'{digest}  snapshot.zip\n')
+        self.assertEqual((self.output / 'snapshot.tar.sha256').read_text(), f'{digest}  snapshot.tar\n')
         self.assertNotIn(CANARY, json.dumps(manifest))
         self.assertNotIn('127.0.0.1', json.dumps(manifest))
-        with zipfile.ZipFile(archive) as snapshot:
-            self.assertEqual(snapshot.namelist(), [file['path'] for file in manifest['files']])
-            self.assertEqual(json.loads(snapshot.read('magelens-snapshot.json')),
+        with tarfile.open(archive, 'r:') as snapshot:
+            self.assertEqual(snapshot.getnames(), [file['path'] for file in manifest['files']])
+            self.assertEqual(json.loads(read_tar_file(snapshot, 'magelens-snapshot.json')),
                              {name: manifest[name] for name in ('version', 'storeCode', 'phpVersion', 'storefrontReachability')})
-            self.assertNotIn(CANARY.encode(), b''.join(snapshot.read(path) for path in snapshot.namelist()))
-            self.assertEqual(snapshot.read('vendor/private/addon/registration.php'),
+            self.assertNotIn(CANARY.encode(), b''.join(read_tar_file(snapshot, path) for path in snapshot.getnames()))
+            self.assertEqual(read_tar_file(snapshot, 'vendor/private/addon/registration.php'),
                              (self.root / 'vendor/private/addon/registration.php').read_bytes())
-            self.assertIn('vendor/private/addon/Session/Manager.php', snapshot.namelist())
-            self.assertEqual((snapshot.getinfo('bin/magento').external_attr >> 16) & 0o777, 0o755)
-            self.assertIn(b"'guest_checkout' => 0", snapshot.read('app/etc/config.php'))
-            self.assertIn(b"'Merchant_Addon' => 1", snapshot.read('app/etc/config.php'))
+            self.assertIn('vendor/private/addon/Session/Manager.php', snapshot.getnames())
+            self.assertEqual(snapshot.getmember('bin/magento').mode, 0o755)
+            self.assertIn(b"'guest_checkout' => 0", read_tar_file(snapshot, 'app/etc/config.php'))
+            self.assertIn(b"'Merchant_Addon' => 1", read_tar_file(snapshot, 'app/etc/config.php'))
             config = self.output / 'config.php'
-            config.write_bytes(snapshot.read('app/etc/config.php'))
+            config.write_bytes(read_tar_file(snapshot, 'app/etc/config.php'))
             groups = subprocess.check_output([PHP, '-r', "echo json_encode((require $argv[1])['scopes']['groups']);",
                                               str(config)], cwd=self.root, text=True)
             self.assertEqual(json.loads(groups), [{'group_id': 0, 'code': None, 'name': '0'},
                                                   {'group_id': 1, 'code': 'main_website_store', 'name': 'main_website_store'}])
             for file in manifest['files']:
-                self.assertEqual(hashlib.sha256(snapshot.read(file['path'])).hexdigest(), file['sha256'])
+                self.assertEqual(hashlib.sha256(read_tar_file(snapshot, file['path'])).hexdigest(), file['sha256'])
         again = self.run_export()
         self.assertIn('already exists', again.stderr)
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), digest)
+
+    def test_tar_round_trip_preserves_long_paths_and_normalizes_metadata(self):
+        names, mapping = self.masking_inputs()
+        path = f"lib/web/{'a' * 140}/{'b' * 140}/Acmeline-{'c' * 140}.js"
+        source = self.put(path, '// Acmeline\n')
+        source.chmod(0o751)
+        empty_path = 'lib/web/empty.js'
+        self.put(empty_path, '')
+        result = self.mask_export(names, mapping)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
+        archive = self.output / 'snapshot.tar'
+        with tarfile.open(archive, 'r:') as snapshot:
+            member = snapshot.getmember(path.replace('Acmeline', alias))
+            self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, '', ''))
+            self.assertEqual((member.mode, member.mtime), (0o755, 315532800))
+            self.assertEqual(read_tar_file(snapshot, member), f'// {alias}\n'.encode())
+            self.assertEqual(read_tar_file(snapshot, empty_path), b'')
+        restored = self.root.parent / 'restored'
+        result = self.restore('restore-snapshot', mapping, archive, restored)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((restored / path).read_bytes(), source.read_bytes())
+        self.assertEqual((restored / path).stat().st_mode & 0o777, 0o700)
+        self.assertEqual((restored / empty_path).read_bytes(), b'')
 
     def test_storefront_checks_run_before_reading_configuration_or_copying(self):
         self.put('app/etc/config.php', '<?php throw new Exception();')
@@ -988,8 +1022,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
         manifest = json.loads((self.output / 'manifest.json').read_text())
         self.assertEqual(manifest['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
         self.assertEqual(manifest['storefrontChecks'], {'homepage': {'storeCode': 'default', 'pageType': 'homepage'}})
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as snapshot:
-            receipt = json.loads(snapshot.read('magelens-snapshot.json'))
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+            receipt = json.loads(read_tar_file(snapshot, 'magelens-snapshot.json'))
         self.assertEqual(receipt['storefrontChecks'], manifest['storefrontChecks'])
 
     def test_mismatched_store_page_or_ambiguous_evidence_blocks_export(self):
@@ -1088,9 +1122,9 @@ echo Acmeline\Badge\Block\Acmeline::html();
             self.put(path, '<?php $api_secret = "fixture_example";')
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as archive:
-            self.assertTrue(set(excluded).isdisjoint(archive.namelist()))
-            self.assertNotIn('omissions.json', archive.namelist())
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+            self.assertTrue(set(excluded).isdisjoint(archive.getnames()))
+            self.assertNotIn('omissions.json', archive.getnames())
         manifest = json.loads((self.output / 'manifest.json').read_text())
         self.assertTrue(set(excluded).issubset({item['path'] for item in manifest['omissions']}))
 
@@ -1103,8 +1137,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
         restored = self.root.parent / 'restored'
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as archive:
-            self.assertNotIn(f'{directory}/credentials.json', archive.namelist())
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+            self.assertNotIn(f'{directory}/credentials.json', archive.getnames())
             archive.extractall(restored)
         self.assertEqual(subprocess.check_output([PHP, str(restored / 'pub/index.php')], text=True), 'ready')
         shutil.rmtree(self.output)
@@ -1135,11 +1169,11 @@ echo Acmeline\Badge\Block\Acmeline::html();
         (self.root / doc).symlink_to('../../README.md')
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as archive:
-            self.assertTrue(set([*artifacts, launcher]).isdisjoint(archive.namelist()))
-            self.assertEqual(archive.read(doc), b'Package overview\n')
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as archive:
+            self.assertTrue(set([*artifacts, launcher]).isdisjoint(archive.getnames()))
+            self.assertEqual(read_tar_file(archive, doc), b'Package overview\n')
             for path in files:
-                self.assertEqual(archive.read(path), (Path(UPSTREAM) / path).read_bytes())
+                self.assertEqual(read_tar_file(archive, path), (Path(UPSTREAM) / path).read_bytes())
         shutil.rmtree(self.output)
         launcher_file.unlink()
         self.put(launcher, '<?php include __DIR__ . "/../n98/magerun2-dist/n98-magerun2";')
@@ -1251,8 +1285,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
         platform_check = self.put('vendor/composer/platform_check.php', '<?php')
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as snapshot:
-            self.assertEqual(snapshot.read('vendor/composer/platform_check.php'), platform_check.read_bytes())
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+            self.assertEqual(read_tar_file(snapshot, 'vendor/composer/platform_check.php'), platform_check.read_bytes())
 
     def test_both_generated_maps_must_register_declared_eager_files(self):
         for name in ('autoload_files.php', 'autoload_static.php'):
@@ -1277,8 +1311,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
 
         result = self.run_export()
         self.assertEqual(result.returncode, 0, result.stderr)
-        with zipfile.ZipFile(self.output / 'snapshot.zip') as snapshot:
-            self.assertIn(eager_path, snapshot.namelist())
+        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+            self.assertIn(eager_path, snapshot.getnames())
 
         self.output = self.output.with_name('export-with-stale-map')
         eager_file.unlink()
