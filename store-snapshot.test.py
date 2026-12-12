@@ -1425,7 +1425,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         diagnostics = json.loads(report)
         findings = diagnostics['findings']
         for path in paths:
-            self.assertTrue(any(f['path'] == path and f['line'] == 2 and f['rule'] == 'github-pat'
+            self.assertTrue(any(f.get('path') == path and f['line'] == 2 and f['rule'] == 'github-pat'
                                 and f['pathSha256'] == hashlib.sha256(path.encode()).hexdigest() for f in findings), path)
         self.assertTrue(any(f.get('path') == key_path and f['rule'] == 'private-key' for f in findings))
         self.assertTrue(any(f['pathSha256'] == hashlib.sha256(sensitive_path.encode()).hexdigest()
