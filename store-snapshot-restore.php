@@ -33,6 +33,11 @@ final class SnapshotRestore
             throw new SnapshotError('Cannot create private restore staging.');
         }
         try {
+            $reviewed = $stage . '/snapshot';
+            self::copyArchive($snapshot, $reviewed, SnapshotTar::MAX_GZIP_BYTES, requireGzip: true);
+            if (hash_file('sha256', $reviewed) !== $digest) {
+                throw new SnapshotError('The reviewed snapshot does not match the authenticated recovery mapping.');
+            }
             $result = $stage . '/result';
             if (!mkdir($result, 0700)) {
                 throw new SnapshotError('Cannot create private restore staging.');
@@ -40,11 +45,9 @@ final class SnapshotRestore
             if ($kit) {
                 $copy = $stage . '/kit';
                 self::copyArchive($arguments[4], $copy, SnapshotTar::MAX_BYTES);
-                self::unpackKit($copy, $names, $result, $snapshot, $digest);
+                self::unpackKit($copy, $names, $result, $reviewed, $digest);
             } else {
-                $reviewed = $stage . '/snapshot';
-                $signature = self::stageSnapshot($snapshot, $reviewed, $digest);
-                self::restoreEntries(self::snapshotEntries($reviewed, $signature), $names, $result, 'composer.lock');
+                self::restoreEntries(SnapshotTar::entries($reviewed, true), $names, $result, 'composer.lock');
             }
             publishSnapshotDirectory($result, $output);
         } finally {
@@ -61,21 +64,27 @@ final class SnapshotRestore
         }
     }
 
-    private static function copyArchive(string $input, string $copy, int $limit): void
+    private static function copyArchive(string $input, string $copy, int $limit, bool $requireGzip = false): void
     {
         $source = fopen($input, 'rb');
-        $target = fopen($copy, 'xb');
+        if ($source === false) {
+            throw new SnapshotError('Cannot open the reviewed archive.');
+        }
+        $target = null;
         try {
-            $size = $source ? (fstat($source)['size'] ?? null) : null;
-            $copied = $source && $target ? stream_copy_to_stream($source, $target, $limit + 1) : false;
+            if ($requireGzip && (fread($source, strlen(SnapshotTar::GZIP_MAGIC)) !== SnapshotTar::GZIP_MAGIC
+                || !rewind($source))) {
+                throw new SnapshotError('The reviewed source snapshot must be a gzip-compressed TAR (.tar.gz).');
+            }
+            $target = fopen($copy, 'xb');
+            $size = fstat($source)['size'] ?? null;
+            $copied = $target ? stream_copy_to_stream($source, $target, $limit + 1) : false;
             if ($copied === false || $copied !== $size || $copied > $limit
                 || (fstat($source)['size'] ?? null) !== $size || !fflush($target)) {
                 throw new SnapshotError('Cannot copy the reviewed archive to private staging within the size limit.');
             }
         } finally {
-            if ($source) {
-                fclose($source);
-            }
+            fclose($source);
             if ($target) {
                 fclose($target);
             }
@@ -111,25 +120,17 @@ final class SnapshotRestore
         return new SnapshotRestoredKit($folder, $manifest, $index);
     }
 
-    private static function verifyKitSnapshot(string $snapshot, string $signature, ?ZipArchive $kit): void
+    private static function verifyKitSnapshot(string $snapshot, ?ZipArchive $kit): void
     {
-        $gzip = str_starts_with($signature, SnapshotTar::GZIP_MAGIC);
-        if ($kit === null && !$gzip) {
-            return;
-        }
         $remaining = $kit === null ? [] : ['composer.json' => true, 'composer.lock' => true];
-        foreach (self::snapshotEntries($snapshot, $signature) as $entry) {
+        foreach (SnapshotTar::entries($snapshot, true) as $entry) {
             $path = $entry['path'];
             if (!$entry['directory'] && isset($remaining[$path])) {
                 if (self::readContents($entry['contents']) !== self::readArchiveFile($kit, "src/$path")) {
                     break;
                 }
                 unset($remaining[$path]);
-                if ($remaining === [] && !$gzip) {
-                    return;
-                }
             }
-            unset($entry);
         }
         if ($remaining !== []) {
             throw new SnapshotError('The generated kit Composer files differ from the reviewed snapshot.');
@@ -149,7 +150,7 @@ final class SnapshotRestore
     private static function openZip(string $archive): ZipArchive
     {
         if (!class_exists(ZipArchive::class)) {
-            throw new SnapshotError('Restoring generated ZIP kits and older ZIP snapshots requires PHP zip.');
+            throw new SnapshotError('Restoring generated ZIP kits requires PHP zip.');
         }
         $zip = new ZipArchive();
         if ($zip->open($archive, ZipArchive::RDONLY | ZipArchive::CHECKCONS) !== true) {
@@ -158,80 +159,16 @@ final class SnapshotRestore
         return $zip;
     }
 
-    private static function stageSnapshot(string $input, string $reviewed, string $digest): string
-    {
-        self::copyArchive($input, $reviewed, SnapshotTar::MAX_GZIP_BYTES);
-        $signature = file_get_contents($reviewed, false, null, 0, 4) ?: '';
-        if (!str_starts_with($signature, SnapshotTar::GZIP_MAGIC)) {
-            self::checkArchiveFile($reviewed, SnapshotTar::MAX_ARCHIVE_BYTES);
-        }
-        if (hash_file('sha256', $reviewed) !== $digest) {
-            throw new SnapshotError('The reviewed snapshot does not match the authenticated recovery mapping.');
-        }
-        return $signature;
-    }
-
-    private static function verifyUncompressedSnapshot(string $snapshot, string $digest): bool
-    {
-        $source = fopen($snapshot, 'rb');
-        if ($source === false) {
-            throw new SnapshotError('Cannot open the reviewed snapshot.');
-        }
-        try {
-            $size = fstat($source)['size'] ?? null;
-            $signature = fread($source, 4);
-            if ($signature === false) {
-                throw new SnapshotError('Cannot read the reviewed snapshot.');
-            }
-            if (str_starts_with($signature, SnapshotTar::GZIP_MAGIC)) {
-                // Gzip snapshots must also be read through the trailer.
-                return false;
-            }
-            $limit = SnapshotTar::MAX_ARCHIVE_BYTES;
-            if ($size === null || $size > $limit) {
-                throw new SnapshotError('Supply regular, local archive files within the size limit.');
-            }
-            // Hash the same bytes whose signature selected digest-only verification.
-            $hash = hash_init('sha256');
-            hash_update($hash, $signature);
-            if (hash_update_stream($hash, $source, $limit + 1 - strlen($signature)) !== $size - strlen($signature)
-                || hash_final($hash) !== $digest) {
-                throw new SnapshotError('The reviewed snapshot does not match the authenticated recovery mapping.');
-            }
-            return true;
-        } finally {
-            fclose($source);
-        }
-    }
-
     private static function unpackKit(string $archive, SnapshotNames $names, string $result, string $snapshot, string $digest): void
     {
         $zip = self::openZip($archive);
         try {
             $bundlesComposer = $zip->locateName('src/composer.json') !== false && $zip->locateName('src/composer.lock') !== false;
             $kit = self::readKit($zip, $digest);
-            if ($bundlesComposer || !self::verifyUncompressedSnapshot($snapshot, $digest)) {
-                $reviewed = dirname($archive) . '/snapshot';
-                $signature = self::stageSnapshot($snapshot, $reviewed, $digest);
-                self::verifyKitSnapshot($reviewed, $signature, $bundlesComposer ? $zip : null);
-                unlink($reviewed);
-            }
+            self::verifyKitSnapshot($snapshot, $bundlesComposer ? $zip : null);
+            unlink($snapshot);
             self::restoreEntries(self::zipEntries($zip), $names, $result, $bundlesComposer ? 'src/composer.lock' : null, $kit);
             $kit->finish($result, $names);
-        } finally {
-            $zip->close();
-        }
-    }
-
-    private static function snapshotEntries(string $archive, string $signature): Generator
-    {
-        if (!in_array($signature, ["PK\x03\x04", "PK\x05\x06"], true)) {
-            yield from SnapshotTar::entries($archive, str_starts_with($signature, SnapshotTar::GZIP_MAGIC));
-            return;
-        }
-        $zip = self::openZip($archive);
-        try {
-            yield from self::zipEntries($zip);
         } finally {
             $zip->close();
         }

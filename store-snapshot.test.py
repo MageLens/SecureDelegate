@@ -2,6 +2,7 @@
 
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -359,8 +360,9 @@ INSERT INTO {prefix}core_config_data VALUES
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout, re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
 
-    def mask_export(self, names, mapping, key='a1' * 32, **kwargs):
-        return self.run_export(extra=('--mask-names', str(names), str(mapping)), key=key, **kwargs)
+    def mask_export(self, names, mapping, key='a1' * 32, compressed=True, **kwargs):
+        flags = ('--gzip',) if compressed else ()
+        return self.run_export(extra=(*flags, '--mask-names', str(names), str(mapping)), key=key, **kwargs)
 
     def restore(self, mode, mapping, archive, output, kit=None, key='a1' * 32, php_options=()):
         inputs = [str(kit)] if kit is not None else []
@@ -441,13 +443,13 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertNotIn('acmeline', (result.stdout + result.stderr).lower())
         self.assertEqual(mapping.stat().st_mode & 0o777, 0o600)
         self.assertNotIn(b'Acmeline', mapping.read_bytes())
-        archive = self.output / 'snapshot.tar'
+        archive = self.output / 'snapshot.tar.gz'
         manifest = self.output / 'manifest.json'
         self.assertNotIn('acmeline', manifest.read_text().lower())
         self.assertEqual(sorted(path.name for path in self.output.iterdir()),
-                         ['manifest.json', 'snapshot.tar', 'snapshot.tar.sha256'])
+                         ['manifest.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
         masked = self.root.parent / 'masked-shop'
-        with tarfile.open(archive, 'r:') as snapshot:
+        with tarfile.open(archive, 'r:gz') as snapshot:
             self.assertTrue(set(excluded).isdisjoint(snapshot.getnames()))
             self.assertNotIn(names.name, snapshot.getnames())
             self.assertNotIn(mapping.name, snapshot.getnames())
@@ -526,8 +528,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
                 recovery = mapping.with_name(f'recovery-{include_policy}.sealed')
                 result = self.mask_export(names, recovery)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                archive = self.output / 'snapshot.tar'
-                with tarfile.open(archive, 'r:') as snapshot:
+                archive = self.output / 'snapshot.tar.gz'
+                with tarfile.open(archive, 'r:gz') as snapshot:
                     composer_bytes = read_tar_file(snapshot, 'composer.json')
                     lock_bytes = read_tar_file(snapshot, 'composer.lock')
                     masked_composer = json.loads(composer_bytes)
@@ -613,11 +615,11 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
         result = self.mask_export(names, mapping)
         self.assertEqual(result.returncode, 0, result.stderr)
-        first = self.output.rename(self.root.parent / 'first-export') / 'snapshot.tar'
+        first = self.output.rename(self.root.parent / 'first-export') / 'snapshot.tar.gz'
         result = self.mask_export(names, self.root.parent / 'second.sealed', key='b2' * 32)
         self.assertEqual(result.returncode, 0, result.stderr)
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
-        second = self.output / 'snapshot.tar'
+        second = self.output / 'snapshot.tar.gz'
         self.assertNotEqual(hashlib.sha256(first.read_bytes()).digest(), hashlib.sha256(second.read_bytes()).digest())
 
         output = self.root.parent / 'restored-tests'
@@ -647,7 +649,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
         exported = self.mask_export(names, mapping)
         self.assertEqual(exported.returncode, 0, exported.stderr)
-        archive = self.output / 'snapshot.tar'
+        archive = self.output / 'snapshot.tar.gz'
         snapshot_bytes = archive.read_bytes()
         digest = hashlib.sha256(snapshot_bytes).hexdigest()
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', exported.stdout)[1].lower()
@@ -728,10 +730,13 @@ echo Acmeline\Badge\Block\Acmeline::html();
                 self.assertEqual(archive.read_bytes(), snapshot_bytes)
 
     def test_restore_kit_preserves_snapshot_digest_containing_hex_alias(self):
-        archive = self.root.parent / 'legacy-snapshot.zip'
+        archive = self.root.parent / 'snapshot.tar.gz'
         for number in range(32):
-            with zipfile.ZipFile(archive, 'w') as bundle:
-                bundle.writestr(zipfile.ZipInfo('lib/README.md'), f'Synthetic snapshot fixture {number}\n')
+            content = f'Synthetic snapshot fixture {number}\n'.encode()
+            entry = tarfile.TarInfo('lib/README.md')
+            entry.size = len(content)
+            with tarfile.open(archive, 'w:gz', format=tarfile.USTAR_FORMAT) as snapshot:
+                snapshot.addfile(entry, io.BytesIO(content))
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             match = re.search('[a-f]{4}', digest)
             if match:
@@ -741,7 +746,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         name = f'{alias[0]}xyz'
         mapping = self.root.parent / 'recovery.sealed'
         self.seal_snapshot_digest(mapping, digest, name, alias)
-        restored_source = self.root.parent / 'restored-legacy-snapshot'
+        restored_source = self.root.parent / 'restored-snapshot'
         result = self.restore('restore-snapshot', mapping, archive, restored_source)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((restored_source / 'lib/README.md').is_file())
@@ -755,46 +760,37 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertEqual(json.loads((restored / 'delivery/manifest.json').read_text())['sourceSnapshotSha256'], digest)
         self.assertIn(f'#{name}-badge', (restored / 'tests/badge.spec.js').read_text())
 
-    def test_restore_kit_uses_digest_only_for_large_tar_and_legacy_zip(self):
-        if subprocess.run([PHP, '-r', "exit(function_exists('posix_setrlimit') ? 0 : 1);"]).returncode:
-            self.skipTest('Requires PHP POSIX to limit the size of files written during restore')
-        # A restore may write the small kit and restored tests, but cannot copy either 16 MiB source.
-        limit = self.put('file-limit.php', "<?php if (!posix_setrlimit(POSIX_RLIMIT_FSIZE, 12582912, 12582912)) exit(2);")
-        php_options = ('-d', f'auto_prepend_file={limit}')
-        large = self.put('large.css', ' ' * (16 * 1024 * 1024))
-        tar_source = self.root.parent / 'source.tar'
-        zip_source = self.root.parent / 'source.zip'
-        with tarfile.open(tar_source, 'w') as archive:
-            archive.add(large, arcname='lib/large.css')
+    def test_restore_requires_a_gzip_source_even_with_matching_digests(self):
+        # A gzip-looking filename must not let either legacy archive format through.
+        source_file = self.put('style.css', 'body { display: block; }\n')
+        tar_source = self.root.parent / 'uncompressed.tar.gz'
+        zip_source = self.root.parent / 'legacy-zip.tar.gz'
+        with tarfile.open(tar_source, 'w', format=tarfile.USTAR_FORMAT) as archive:
+            archive.add(source_file, arcname='lib/style.css')
         with zipfile.ZipFile(zip_source, 'w') as archive:
-            archive.write(large, arcname='lib/large.css')
+            archive.write(source_file, arcname='lib/style.css')
 
         for source in (tar_source, zip_source):
-            with self.subTest(format=source.suffix):
-                kit = source.with_suffix(source.suffix + '.kit.zip')
-                with zipfile.ZipFile(kit, 'w') as bundle:
-                    self.write_kit_manifest(bundle, source)
-                    bundle.writestr('tests/badge.spec.js', '// Aaaaaaaa\n')
-                mapping = source.with_suffix(source.suffix + '.recovery')
-                self.seal_snapshot_digest(mapping, hashlib.sha256(source.read_bytes()).hexdigest())
-                restored = source.with_suffix(source.suffix + '.restored')
-                result = self.restore('restore-kit', mapping, source, restored, kit=kit, php_options=php_options)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual((restored / 'tests/badge.spec.js').read_text(), '// Acmeline\n')
-                with source.open('ab') as stream:
-                    stream.write(b'modified')
-                rejected = source.with_suffix(source.suffix + '.rejected')
-                result = self.restore('restore-kit', mapping, source, rejected, kit=kit, php_options=php_options)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn('does not match the authenticated recovery mapping', result.stderr)
-                self.assertFalse(rejected.exists())
-                self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
+            kit = source.with_suffix('.kit.zip')
+            with zipfile.ZipFile(kit, 'w') as bundle:
+                self.write_kit_manifest(bundle, source)
+                bundle.writestr('tests/badge.spec.js', '// Aaaaaaaa\n')
+            mapping = source.with_suffix('.recovery')
+            self.seal_snapshot_digest(mapping, hashlib.sha256(source.read_bytes()).hexdigest())
+            output = source.with_suffix('.restored')
+            for mode, bundle in [('restore-snapshot', None), ('restore-kit', kit)]:
+                with self.subTest(source=source.name, mode=mode):
+                    result = self.restore(mode, mapping, source, output, kit=bundle)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn('source snapshot must be a gzip-compressed TAR', result.stderr)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(list(self.root.parent.glob('.magelens-snapshot-*')), [])
 
     def test_restore_kit_rejects_an_inconsistent_original_inventory(self):
         names, mapping = self.masking_inputs()
         exported = self.mask_export(names, mapping)
         self.assertEqual(exported.returncode, 0, exported.stderr)
-        archive = self.output / 'snapshot.tar'
+        archive = self.output / 'snapshot.tar.gz'
         source_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         path = 'playwright/e2e/badge.spec.js'
         old_body = b'// original spec\n'
@@ -830,7 +826,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
         exported = self.mask_export(names, mapping)
         self.assertEqual(exported.returncode, 0, exported.stderr)
-        archive = self.output / 'snapshot.tar'
+        archive = self.output / 'snapshot.tar.gz'
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', exported.stdout)[1]
         source = f'src/app/code/{alias}/Badge/README.md'
         spec = f'playwright/e2e/{alias}.spec.js'
@@ -917,7 +913,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         result = self.mask_export(names, mapping, store='acmeline')
         self.assertEqual(result.returncode, 0, result.stderr)
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as snapshot:
             receipt = json.loads(read_tar_file(snapshot, 'magelens-snapshot.json'))
             self.assertEqual(receipt['storeCode'], alias.lower())
             self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
@@ -938,7 +934,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         result = self.mask_export(names, mapping)
         self.assertEqual(result.returncode, 0, result.stderr)
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
-        with tarfile.open(self.output / 'snapshot.tar', 'r:') as snapshot:
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as snapshot:
             config = read_tar_file(snapshot, f'app/code/{alias}/Badge/etc/module.xml')
             self.assertIn(f'{alias[:4]}{alias[4].upper()}{alias[5:]}_Badge'.encode(), config)
 
@@ -947,7 +943,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.put('app/code/Acmeline/Badge/etc/module.xml', '<module name="Acmeline_Badge"/>')
         result = self.mask_export(names, mapping)
         self.assertEqual(result.returncode, 0, result.stderr)
-        archive = self.output / 'snapshot.tar'
+        archive = self.output / 'snapshot.tar.gz'
         restored = self.root.parent / 'restored'
         result = self.restore('restore-snapshot', self.root.parent / 'missing.sealed', archive, restored)
         self.assertIn('recovery file', result.stderr)
@@ -961,7 +957,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.assertIn('authenticate', result.stderr)
         self.assertFalse(restored.exists())
         mapping.write_bytes(sealed)
-        different = self.root.parent / 'different.tar'
+        different = self.root.parent / 'different.tar.gz'
         different.write_bytes(archive.read_bytes() + b'modified')
         result = self.restore('restore-snapshot', mapping, different, restored)
         self.assertIn('does not match', result.stderr)
@@ -1032,8 +1028,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
         result = self.mask_export(names, mapping)
         self.assertEqual(result.returncode, 0, result.stderr)
         alias = re.search(r'Rule 1 → ([A-Za-z0-9]+)', result.stdout)[1]
-        archive = self.output / 'snapshot.tar'
-        with tarfile.open(archive, 'r:') as snapshot:
+        archive = self.output / 'snapshot.tar.gz'
+        with tarfile.open(archive, 'r:gz') as snapshot:
             member = snapshot.getmember(path.replace('Acmeline', alias))
             self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, '', ''))
             self.assertEqual((member.mode, member.mtime), (0o755, 315532800))
@@ -1051,7 +1047,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         path = f"lib/web/{'a' * 140}/Acmeline-{'b' * 110}.js"
         self.put(path, '// Acmeline\n').chmod(0o755)
         self.put('lib/web/series.js', '/*\n' + '\n'.join(str(number ** 3) for number in range(4096)) + '\n*/\n')
-        result = self.mask_export(names, mapping.with_name('tar.recovery'))
+        result = self.mask_export(names, mapping.with_name('tar.recovery'), compressed=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         plain = self.output / 'snapshot.tar'
 
