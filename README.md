@@ -28,7 +28,7 @@ Use the v1.3.0 default export for hosted uploads while gzip support rolls out. [
 
 ## Prerequisites
 
-Use Linux and PHP CLI 8.3–8.6 with `curl`, `fileinfo`, `pdo_mysql`, `phar`, `tokenizer`, `zlib` and `proc_open` enabled. Masking and restore also require PHP sodium. Restoring generated test kits requires PHP zip. The PHAR bundles Gitleaks for Linux x86-64 and ARM64. It extracts the scanner into private staging and deletes it after the run. The automatic export creates a private directory under your home directory or the system temporary directory if home is unavailable or inside Magento. [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
+Use Linux and PHP CLI 8.3–8.6 with `curl`, `fileinfo`, `pdo_mysql`, `phar`, `tokenizer`, `zlib` and `proc_open` enabled. Masking and restore also require PHP sodium. Restoring generated test kits requires PHP zip. The PHAR bundles Gitleaks for Linux x86-64 and ARM64. It extracts the scanner and PHP linters into private staging and deletes them after the run. The automatic export creates a private directory under your home directory or the system temporary directory if home is unavailable or inside Magento. The PHAR needs an output filesystem that permits executing the bundled PHP linters. [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
 
 The public download requires no GitHub account, Composer credentials or SecureDelegate source checkout. Keep the PHAR for masking and restore. Set `$phar` to its absolute path for the examples below.
 
@@ -43,7 +43,7 @@ php "$phar" default /path/to/new-snapshot
 php "$phar" default /path/to/new-snapshot https://shop.example.test/
 ```
 
-If the output filesystem disallows execution or your Linux architecture needs a different scanner, add the absolute path to a trusted Gitleaks executable outside Magento after the output directory or the optional URL arguments. The standalone PHP source requires the scanner path.
+To use a different scanner, add the absolute path to a trusted Gitleaks executable outside Magento after the output directory or the optional URL arguments. The standalone PHP source requires the scanner path. It uses its own PHP CLI and any versioned CLIs at `/usr/bin/php8.3` through `/usr/bin/php8.6`. When the generation target lacks a CLI, the report can still identify implicit nullable parameters. Exporting custom PHP with a known target requires a linter for the exact release.
 
 The version 2 receipt records HTTP statuses in `storefrontReachability`. SecureDelegate adds the selected store code when Magento supports store codes in URLs. Each automatic probe must return `X-MageLens-Store-Code` for the selected view if active views span multiple websites or store groups, or if multiple views are active and store codes are disabled. This applies to homepage overrides as well. The application can also supply `X-MageLens-Page-Type` with `homepage`, `pdp` or `plp` to record the page's identity in `storefrontChecks`. Supply these headers from the resolved storefront request, including correctly scoped cache hits. Conflicting or duplicate evidence blocks export. The receipt omits URLs and response content. Booting the archive with disposable services requires a separate rehearsal.
 
@@ -56,6 +56,26 @@ SecureDelegate omits known non-runtime documentation and development files with 
 Review `manifest.json` for the file list, hashes, omissions and reviewed findings before sharing the snapshot. The manifest records the archive's `format` (`tar` or `tar.gz`), its size on disk in `archiveBytes` and the SHA-256 of those same bytes in `archiveSha256`. `expandedBytes` is the sum of the sizes of the archived files. The store code and probe results are in the archive's `magelens-snapshot.json`. Keep the manifest and checksum files for local review.
 
 Unresolved findings block publication and produce a redacted `findings.json` inside a private directory next to the intended output. It lists every location, rule, source line and SHA-256 of the relative path. The report leaves out matched text and source excerpts. If a filename is flagged, use `private-filenames.json` in the same directory to look up its path by SHA-256. Keep that lookup local because it contains the flagged filenames. Review the reported files, replace any credentials with dummy values in the export build and rerun. Secret scanning detects known patterns. Review custom source and assets before transfer.
+
+## PHP compatibility before export
+
+SecureDelegate defaults to **PHP 8.4.28**, the generation runtime in [MageLens v1.10.0](https://github.com/MageLens/MageLens/releases/tag/v1.10.0). The hosted launcher selects its MageLens release independently of the exporter. For example, an export on PHP 8.3.37 blocks a constructor that triggers an implicit-nullability deprecation on PHP 8.4.28. The archive's `magelens-snapshot.json` records the full exporting CLI version in `phpVersion` and adds `targetPhp` when the selected release differs.
+
+If your generation environment runs a different release, set `MAGELENS_SNAPSHOT_TARGET_PHP` to that exact version. This setting changes the local checks and the archive metadata. It cannot change the hosted launcher's runtime. Custom PHP source requires an exact match for the selected release. When the PHAR lacks a matching linter, set `MAGELENS_SNAPSHOT_LINT_PHP` to a trusted absolute PHP CLI path outside Magento.
+
+With `MAGELENS_SNAPSHOT_TARGET_PHP=unknown`, source diagnostics on any checked version block publication. The Composer report shows a representative patch for each PHP line. If all representatives fail, SecureDelegate checks whether any stable patch in the supported range satisfies the combined PHP requirements and conflicts. An exact constraint such as `8.4.27` can still pass even when the bundled PHP 8.4 linter is 8.4.28. This does not confirm that the hosted runtime supports the project.
+
+The PHAR checks every final staged `.php` and `.phtml` file under `app/code` on PHP 8.3, 8.4, 8.5 and 8.6. It uses the running CLI when it matches the target and bundled linters for the other versions. Each linter compiles files with all diagnostic levels enabled. The report gives a separate result and the exact lint version for each PHP line. Syntax errors and source diagnostics that Magento raises as exceptions block publication for the selected target. For masked exports, each available linter also checks PHP files changed by masking outside `app/code` for syntax and compile errors. A version passes only after its linter has checked every file in scope. The report shows `not-required` when there are no files to check. [PHP CLI lint](https://www.php.net/releases/8.3/en.php) · [Mage-OS error handler](https://github.com/mage-os/mageos-magento2/blob/4.0.0/lib/internal/Magento/Framework/App/ErrorHandler.php)
+
+SecureDelegate checks Composer requirements and conflicts in the root project and locked production packages for every supported PHP release. This includes `php`, `php-64bit`, `php-ipv6`, `php-debug` and `php-zts`. The generation images use 64-bit PHP-FPM with IPv6 enabled, without debug or thread safety.
+
+Extension checks use the generation image inventory for the exact target, whether detected or set explicitly. SecureDelegate includes inventories for PHP 8.4.28 ([MageLens v1.10.0](https://github.com/MageLens/MageLens/releases/tag/v1.10.0)) and PHP 8.5.13 (MageLens build using Mark Shust 53.2.0). For other releases, extensions remain unverified unless you supply an inventory. Extensions absent from a complete inventory are treated as missing unless satisfied by a production package that provides or replaces the extension. The check runs offline, reads staged metadata directly and ignores `config.platform` overrides. [Composer platform requirements](https://getcomposer.org/doc/articles/composer-platform-dependencies.md)
+
+If MageLens provides a custom extension inventory, pass it in `MAGELENS_SNAPSHOT_TARGET_EXTENSIONS` as a JSON object keyed by extension name without the `ext-` prefix. Use a version string for a known version, `true` for presence with an unknown version, and `false` for absence. Missing entries in a custom profile are unverified. SecureDelegate maintains the bundled profiles in `magelens-php-platform.json` using `composer show --platform --format=json` from each generation image.
+
+Review the private `php-compatibility.json` alongside a successful archive. A blocked export prints the path to its separate private report and produces no archive, checksum or recovery file. Each source finding gives the staged relative path, line and parameter where available, with a suggested fix. For a masked path, run `--preview-names` with the same rules and key to locate the corresponding original. Use an explicit nullable type such as `?T` or `T|null`. If a required parameter follows, remove the earlier default to preserve argument order, or move the required parameter first and update callers. For a platform blocker, review the indicated Composer requirement and use a compatible dependency or generation profile.
+
+Keep the report local and upload only the reviewed archive. Rehearsing Magento's `setup:di:compile` in a disposable build can verify runtime behavior beyond compile-only linting.
 
 ## Mask selected names locally
 
@@ -72,7 +92,7 @@ umask 077
 php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;' > /private/snapshot.key
 ```
 
-From the Magento root, run the usual export command with `--preview-names` and redirect the private key from disk. The preview scans both inventories, validates the masked configuration and Composer data, and prints each rule's alias and replacement counts.
+From the Magento root, run the usual export command with `--preview-names` and redirect the private key from disk. The preview scans both inventories, prints each rule's alias and replacement counts, and runs the same PHP and Composer checks as export.
 
 ```sh
 php "$phar" default /path/to/new-snapshot \
@@ -92,7 +112,11 @@ Matching applies to literal occurrences in filenames and in supported UTF-8 sour
 
 ## Restore locally
 
-Both restore commands require the original gzip-compressed TAR snapshot, its recovery file and the original key. To restore a Cypress or Playwright suite, also supply the reviewed generated kit ZIP. Each command writes to a new directory for inspection and leaves the input archives intact.
+Both restore commands require the original gzip-compressed TAR snapshot, its recovery file and the original key. The recovery file records the selected PHP release so restore can check changed PHP files with the same parser. If you used a separate CLI for export, keep it available through `MAGELENS_SNAPSHOT_LINT_PHP`.
+
+For older recovery files without a target, restore uses the original snapshot’s `phpVersion` to select a linter from the same PHP line. If the version is missing or that PHP line is unavailable, restore uses the local CLI. You can set `MAGELENS_SNAPSHOT_TARGET_PHP` to specify an exact release for these older files.
+
+To restore a Cypress or Playwright suite, also supply the reviewed generated kit ZIP. Each command writes to a new directory for inspection and leaves the input archives intact.
 
 ```sh
 php "$phar" restore-snapshot /private/snapshot.recovery \
@@ -108,7 +132,7 @@ When the input kit supplies an inventory, restore requires every file to be list
 
 ## Focused local verification
 
-Use Python 3 and the PHP and Gitleaks prerequisites above, including sodium for masking and PHP zip for the ZIP restore tests. Run from the root of a clean SecureDelegate checkout or the extracted source archive. The suite uses a loopback HTTP fixture and a small Magento-shaped installed tree with a synthetic private Composer package. It exercises storefront failures, credential exclusions, archive integrity, masked module loading, test restoration, and wrong-key or tampered recovery files. With Node installed, it also runs the restored test fixture against the original fixture markup.
+Use Python 3 and the PHP and Gitleaks prerequisites above, including sodium for masking and PHP zip for the ZIP restore tests. Run from the root of a clean SecureDelegate checkout or the extracted source archive. For standalone tests with another CLI, set `MAGELENS_SNAPSHOT_LINT_PHP` to the absolute path of a PHP 8.4.28 executable. The suite uses a loopback HTTP fixture and a small Magento-shaped installed tree with a synthetic private Composer package. It exercises storefront failures, credential exclusions, archive integrity, masked module loading, test restoration, and wrong-key or tampered recovery files. With Node installed, it also runs the restored test fixture against the original fixture markup.
 
 ```sh
 MAGELENS_SNAPSHOT_PHP=/absolute/path/to/php \
@@ -120,11 +144,14 @@ Run the same suite with PHP 8.3, 8.4, 8.5 and 8.6 when qualifying a change to th
 
 CI runs the additional storefront discovery tests against a disposable MariaDB database and checks the Mage-OS cases with pinned upstream fixture files. For the same tests locally, set `MAGELENS_SNAPSHOT_TEST_MYSQL_HOST` to a disposable server with the `snapshot` test database and `snapshot` test user with password `snapshot-test`. Set `MAGELENS_SNAPSHOT_UPSTREAM_FIXTURE` to an installed Mage-OS 4 build matching issue #6 or a fixture directory with the pinned files fetched by the release workflow.
 
-To build and test the PHAR locally, use `bash`, `curl`, `tar` and `sha256sum` to download and verify the bundled Gitleaks binaries, then build with PHP. Use the extracted executable for the external-scanner tests (`x64` below, or `arm64` on ARM64).
+To build and test the PHAR locally, use `bash`, `curl`, `tar` and `sha256sum` to verify the Gitleaks binaries. Build the PHP linters on an Alpine Linux host with `binutils`, `build-base`, `bison`, `linux-headers`, `re2c` and `xz` installed. The release workflow combines the x86-64 and ARM64 build outputs. For a single-architecture local build, specify `x64` or `arm64` in the PHAR command and use the matching Gitleaks executable.
 
 ```sh
 work=$(mktemp -d) && bash download-gitleaks.sh "$work/gitleaks"
-php -d phar.readonly=0 build-phar.php "$work/securedelegate.phar" "$work/gitleaks"
+for minor in 8.3 8.4 8.5 8.6; do
+  bash build-php-linter.sh "$minor" "$work/linters"
+done
+php -d phar.readonly=0 build-phar.php "$work/securedelegate.phar" "$work/gitleaks" "$work/linters" x64
 MAGELENS_SNAPSHOT_GITLEAKS="$work/gitleaks/gitleaks-linux-x64" \
   MAGELENS_SNAPSHOT_PHAR="$work/securedelegate.phar" python3 store-snapshot.test.py -v
 ```

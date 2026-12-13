@@ -128,11 +128,14 @@ return array(
         target.write_text(text)
         return target
 
-    def run_export(self, urls=None, scanner=None, store='default', extra=(), key=None, php_options=()):
-        scanners = [scanner] if scanner else ([] if PHAR else [SCANNER])
-        return subprocess.run([PHP, *php_options, EXPORTER[1], store, str(self.output),
+    def run_export(self, urls=None, scanner=None, store='default', extra=(), key=None, php_options=(), environment=None,
+                   standalone=False):
+        entry = str(COLLECTOR) if standalone else EXPORTER[1]
+        scanners = [scanner] if scanner else ([] if PHAR and not standalone else [SCANNER])
+        return subprocess.run([PHP, *php_options, entry, store, str(self.output),
                                *(urls or self.urls()), *scanners, *extra], cwd=self.root,
-                              input=key, text=True, capture_output=True, timeout=60)
+                              input=key, text=True, capture_output=True, timeout=60,
+                              env={**os.environ, **(environment or {})})
 
     def urls(self):
         return [f'http://127.0.0.1:{self.server.server_port}{path}' for path in self.server.pages]
@@ -197,21 +200,51 @@ INSERT INTO {prefix}url_rewrite VALUES ('product', 12, 7, 'product.html'),
     def test_discovers_and_probes_storefront_without_input(self):
         prefix, schema, mysql, pages = self.catalog_fixture()
         arguments = [] if PHAR else ['default', str(self.output), SCANNER]
+        environment = {**os.environ, 'HOME': str(self.root.parent)}
+        environment.pop('MAGELENS_SNAPSHOT_TARGET_PHP', None)
         result = subprocess.run([*EXPORTER, *arguments], cwd=self.root, stdin=subprocess.DEVNULL,
-                                text=True, capture_output=True, env={**os.environ, 'HOME': str(self.root.parent)}, timeout=60)
+                                text=True, capture_output=True, env=environment, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.requests, list(pages))
         output = next(self.root.parent.glob('securedelegate-*')) if PHAR else self.output
         self.assertEqual(output.stat().st_mode & 0o777, 0o700)
         self.assertIn(str(output / 'snapshot.tar.gz'), result.stdout)
         self.assertEqual(sorted(path.name for path in output.iterdir()),
-                         ['manifest.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
+                         ['manifest.json', 'php-compatibility.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
         with tarfile.open(output / 'snapshot.tar.gz', 'r:gz') as archive:
             receipt = json.loads(read_tar_file(archive, 'magelens-snapshot.json'))
+            php = subprocess.check_output([PHP, '-r', 'echo PHP_VERSION;'], text=True)
+            self.assertEqual(receipt['phpVersion'], php)
+            self.assertEqual(receipt.get('targetPhp', receipt['phpVersion']), '8.4.28')
+            report = json.loads((output / 'php-compatibility.json').read_text())
+            self.assertEqual(report['exporterPhp'], php)
+            self.assertEqual(report['targetPhp'], '8.4.28')
+            self.assertEqual(report['targetPhpSource'], 'MageLens v1.10.0')
             self.assertEqual(receipt['storeCode'], 'default')
             self.assertEqual(receipt['storefrontReachability'], {'homepage': 200, 'pdp': 200, 'plp': 200})
             self.assertNotIn('app/etc/env.php', archive.getnames())
         self.assertNotIn(CANARY, result.stdout + result.stderr)
+
+        if PHAR:
+            bad = self.put('app/code/Merchant/Mail/Sender.php',
+                           '<?php class Sender { function __construct(stdClass $manager = null) {} }')
+            self.server.requests.clear()
+            rejected = subprocess.run([*EXPORTER], cwd=self.root, stdin=subprocess.DEVNULL,
+                                      text=True, capture_output=True, timeout=60,
+                                      env={**environment, 'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28'})
+            self.assertEqual(self.server.requests, list(pages))
+            self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+            self.assertIn('PHP compatibility blocked the snapshot', rejected.stderr)
+            failures = list(self.root.parent.glob('securedelegate-*.php-compatibility-*'))
+            self.assertEqual(len(failures), 1)
+            report = json.loads((failures[0] / 'php-compatibility.json').read_text())
+            self.assertEqual(report['exporterPhp'], php)
+            self.assertEqual(report['targetPhp'], '8.4.28')
+            self.assertEqual(report['findings'][0]['parameter'], '$manager')
+            self.assertEqual(list(self.root.parent.glob('securedelegate-*/snapshot.tar.gz')), [output / 'snapshot.tar.gz'])
+            self.assertEqual(list(self.root.parent.glob('securedelegate-*/snapshot.tar.gz.sha256')),
+                             [output / 'snapshot.tar.gz.sha256'])
+            bad.unlink()
 
         schema.write_text(f"INSERT INTO {prefix}url_rewrite VALUES "
                           "('product', 13, 7, 'another-friendly-url.html'), "
@@ -438,7 +471,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         manifest = self.output / 'manifest.json'
         self.assertNotIn('acmeline', manifest.read_text().lower())
         self.assertEqual(sorted(path.name for path in self.output.iterdir()),
-                         ['manifest.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
+                         ['manifest.json', 'php-compatibility.json', 'snapshot.tar.gz', 'snapshot.tar.gz.sha256'])
         masked = self.root.parent / 'masked-shop'
         with tarfile.open(archive, 'r:gz') as snapshot:
             self.assertTrue(set(excluded).isdisjoint(snapshot.getnames()))
@@ -987,7 +1020,8 @@ echo Acmeline\Badge\Block\Acmeline::html();
         with tarfile.open(archive, 'r:gz') as snapshot:
             self.assertEqual(snapshot.getnames(), [file['path'] for file in manifest['files']])
             self.assertEqual(json.loads(read_tar_file(snapshot, 'magelens-snapshot.json')),
-                             {name: manifest[name] for name in ('version', 'storeCode', 'phpVersion', 'storefrontReachability')})
+                             {name: manifest[name] for name in ('version', 'storeCode', 'phpVersion', 'targetPhp',
+                                                               'storefrontReachability') if name in manifest})
             self.assertNotIn(CANARY.encode(), b''.join(read_tar_file(snapshot, path) for path in snapshot.getnames()))
             self.assertEqual(read_tar_file(snapshot, 'vendor/private/addon/registration.php'),
                              (self.root / 'vendor/private/addon/registration.php').read_bytes())
@@ -1090,6 +1124,23 @@ echo Acmeline\Badge\Block\Acmeline::html();
             self.assertIn('does not match the authenticated recovery mapping', result.stderr)
             self.assertFalse(rejected.exists())
 
+    def test_masking_large_stylesheet_under_memory_limit(self):
+        names, mapping = self.masking_inputs()
+        path = 'lib/web/banner.css'
+        rule = '.Acmeline { width: 100%; padding: 1rem; }\n'
+        contents = rule * (12_000_000 // len(rule))
+        self.put(path, contents)
+        options = ('-d', 'memory_limit=64M')
+        result = self.mask_export(names, mapping, php_options=options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        archive = self.output / 'snapshot.tar.gz'
+        with tarfile.open(archive) as snapshot:
+            self.assertNotIn(b'Acmeline', read_tar_file(snapshot, path))
+        restored = self.root.parent / 'restored-css'
+        result = self.restore('restore-snapshot', mapping, archive, restored, php_options=options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((restored / path).read_text(), contents)
+
     def test_gzip_export_and_restore_with_large_entries_under_memory_limit(self):
         names, mapping = self.masking_inputs()
         max_file_bytes = 24_000_000  # SnapshotTar::MAX_FILE
@@ -1102,6 +1153,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
             self.put(path, contents)
             styles[path] = hashlib.sha256(contents.encode()).hexdigest()
         self.put('lib/web/name-badge.js', '// Acmeline\n')
+        self.put('app/code/Acmeline/Badge/Label.php', "<?php function label(): string { return 'badge'; }")
         php_options = ('-d', 'memory_limit=64M')
         result = self.run_export(php_options=php_options)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1405,7 +1457,7 @@ echo Acmeline\Badge\Block\Acmeline::html();
         diagnostics = json.loads(report)
         findings = diagnostics['findings']
         for path in paths:
-            self.assertTrue(any(f['path'] == path and f['line'] == 2 and f['rule'] == 'github-pat'
+            self.assertTrue(any(f.get('path') == path and f['line'] == 2 and f['rule'] == 'github-pat'
                                 and f['pathSha256'] == hashlib.sha256(path.encode()).hexdigest() for f in findings), path)
         self.assertTrue(any(f.get('path') == key_path and f['rule'] == 'private-key' for f in findings))
         self.assertTrue(any(f['pathSha256'] == hashlib.sha256(sensitive_path.encode()).hexdigest()
@@ -1458,6 +1510,497 @@ echo Acmeline\Badge\Block\Acmeline::html();
         self.blocked(self.run_export(), 'eager autoload file is missing from the snapshot')
         path.write_text(original.replace('/private/addon/registration.php', '/private/addon/Session/Manager.php'))
         self.blocked(self.run_export(), 'Generated Composer eager autoload maps disagree')
+
+    def php_report(self, result, blocked):
+        if blocked:
+            self.blocked(result, 'PHP compatibility blocked the snapshot')
+            self.assertNotIn('.sha256', result.stdout)
+            directory, = self.output.parent.glob('export.php-compatibility-*')
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            directory = self.output
+        report = directory / 'php-compatibility.json'
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(report.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(str(self.root), report.read_text())
+        self.assertNotIn(CANARY, report.read_text())
+        return json.loads(report.read_text())
+
+    def test_php_compatibility_blocks_all_three_deprecations_when_lint_exits_zero(self):
+        module = 'app/code/Merchant/Mail'
+        paths = [
+            self.put(f'{module}/Sender.php', '<?php class Sender { function __construct(stdClass $manager = null) {} }'),
+            self.put(f'{module}/Resolvers.php', '<?php function first(array $args = null) {}\n'
+                                                'function second(array $context = null) {}'),
+        ]
+        lint = subprocess.run([PHP, '-d', 'error_reporting=-1', '-d', 'display_errors=stderr',
+                               '-d', 'log_errors=0', '-l', *paths], capture_output=True, text=True)
+        self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+        if subprocess.check_output([PHP, '-r', 'echo (int) (PHP_VERSION_ID >= 80400);'], text=True) == '1':
+            self.assertEqual((lint.stdout + lint.stderr).count('as nullable is deprecated'), 3)
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28'})
+        report = self.php_report(result, blocked=True)
+        self.assertEqual(self.server.requests, ['/', '/product.html', '/category.html'])
+        self.assertEqual(report['targetPhp'], '8.4.28')
+        self.assertEqual(report['targetPhpSource'], 'MAGELENS_SNAPSHOT_TARGET_PHP')
+        findings = report['findings']
+        if report['source']['unverified']:
+            self.assertFalse(PHAR)
+            self.assertEqual([f['severity'] for f in findings if f['rule'] == 'target-lint-unavailable'], ['blocker'])
+            findings = [f for f in findings if f['rule'] != 'target-lint-unavailable']
+        self.assertCountEqual([(f['rule'], f['parameter'], f['severity']) for f in findings],
+                              [('implicit-nullable', '$context', 'blocker'),
+                               ('implicit-nullable', '$args', 'blocker'),
+                               ('implicit-nullable', '$manager', 'blocker')])
+
+    @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
+    def test_php_compatibility_reports_each_minor_and_round_trips_pipe_for_an_explicit_target(self):
+        path = self.put('app/code/Acmeline/Addon/Pipe.php',
+                        '<?php function formatAcmeline($value) { return $value |> trim(...); }')
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28'})
+        report = self.php_report(result, blocked=True)
+        versions = report['source']['versions']
+        self.assertEqual({minor: row['status'] for minor, row in versions.items()},
+                         {'8.3': 'failed', '8.4': 'failed', '8.5': 'passed', '8.6': 'passed'})
+        for minor, row in versions.items():
+            self.assertTrue(row['lintPhp'].startswith(minor + '.'))
+            self.assertEqual(row['linted'], 1)
+        self.assertTrue(any(f['path'] == str(path.relative_to(self.root)) and f['rule'] == 'php-syntax'
+                            and f['line'] == 1 for f in report['findings']))
+
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.5.13'})
+        report = self.php_report(result, blocked=False)
+        self.assertEqual(report['source']['versions']['8.4']['status'], 'failed')
+        self.assertEqual(report['source']['versions']['8.5']['status'], 'passed')
+        self.assertTrue((self.output / 'snapshot.tar.gz.sha256').is_file())
+
+        self.output = self.output.with_name('masked-export')
+        names, mapping = self.masking_inputs()
+        target = {'MAGELENS_SNAPSHOT_TARGET_PHP': '8.5.13'}
+        result = self.run_export(extra=('--preview-names', str(names)), key='a1' * 32, environment=target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.output.exists())
+        result = self.mask_export(names, mapping, environment=target)
+        report = self.php_report(result, blocked=False)
+        self.assertEqual(report['source']['versions']['8.5']['status'], 'passed')
+        self.assertTrue(mapping.is_file())
+        with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as archive:
+            masked, = [name for name in archive.getnames() if name.endswith('/Pipe.php')]
+            self.assertNotIn('Acmeline', masked)
+            body = read_tar_file(archive, masked)
+            self.assertNotIn(b'Acmeline', body)
+            receipt = json.loads(read_tar_file(archive, 'magelens-snapshot.json'))
+            self.assertEqual(receipt.get('targetPhp', receipt['phpVersion']), '8.5.13')
+        snapshot = self.output / 'snapshot.tar.gz'
+        restored = self.root.parent / 'restored'
+        result = self.restore('restore-snapshot', mapping, snapshot, restored)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((restored / path.relative_to(self.root)).read_bytes(), path.read_bytes())
+        kit = self.root.parent / 'kit.zip'
+        for invalid in (False, True):
+            with zipfile.ZipFile(kit, 'w') as bundle:
+                self.write_kit_manifest(bundle, snapshot)
+                bundle.writestr('src/' + masked, body + (b' function {' if invalid else b''))
+            output = self.root.parent / f'kit-{invalid}'
+            result = self.restore('restore-kit', mapping, snapshot, output, kit)
+            if invalid:
+                self.assertIn('invalid source syntax', result.stderr)
+                self.assertFalse(output.exists())
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((output / 'src' / path.relative_to(self.root)).read_bytes(), path.read_bytes())
+
+    @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
+    def test_php_compatibility_non_target_fatal_is_a_warning(self):
+        self.put('app/code/Merchant/Addon/Compat.php', '<?php function array_first() {}')
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28'})
+        report = self.php_report(result, blocked=False)
+        finding, = report['findings']
+        self.assertEqual((finding['rule'], finding['phpVersions'], finding['severity']),
+                         ('php-compile-error', ['8.5', '8.6'], 'warning'))
+
+    def test_php_compatibility_defaults_to_hosted_generation_release(self):
+        self.put('app/code/Merchant/Mail/Sender.php',
+                 '<?php class Sender { function __construct(stdClass $manager = null) {} }')
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': ''})
+        report = self.php_report(result, blocked=True)
+        self.assertEqual(report['targetPhp'], '8.4.28')
+        self.assertEqual(report['targetPhpSource'], 'MageLens v1.10.0')
+        self.assertEqual(report['platform']['profile']['release'], report['targetPhpSource'])
+        self.assertTrue(any(f['rule'] == 'implicit-nullable' and f['severity'] == 'blocker'
+                            and '8.4' in f['phpVersions'] for f in report['findings']))
+
+    @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
+    def test_legacy_recovery_uses_the_reviewed_snapshot_php_for_both_restore_modes(self):
+        archive = self.root.parent / 'legacy.tar.gz'
+        mapping = self.root.parent / 'legacy.recovery'
+        kit = self.root.parent / 'kit.zip'
+        path = 'app/code/Aaaaaaaa/Addon/Pipe.php'
+        masked = b'<?php function formatAaaaaaaa($value) { return $value |> trim(...); }'
+        receipt = json.dumps({'version': 2, 'storeCode': 'default', 'phpVersion': '8.5.13-1ubuntu1'}).encode()
+        with tarfile.open(archive, 'w:gz', format=tarfile.USTAR_FORMAT) as snapshot:
+            for name, body in [(path, masked), ('magelens-snapshot.json', receipt)]:
+                entry = tarfile.TarInfo(name)
+                entry.size = len(body)
+                snapshot.addfile(entry, io.BytesIO(body))
+
+        # Construct the original v1 recovery format without a targetPhp field.
+        subprocess.run([PHP, '-r', r'''
+            $body = json_encode(['version' => 1, 'snapshotSha256' => hash_file('sha256', $argv[1]),
+                'rules' => [['name' => 'Acmeline', 'alias' => 'Aaaaaaaa']], 'composerLockContentHash' => null]);
+            $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+            file_put_contents($argv[2], "SecureDelegate name mapping v1\n" . $nonce .
+                sodium_crypto_secretbox($body, $nonce, hex2bin(str_repeat('a1', 32))));
+        ''', str(archive), str(mapping)], check=True)
+        with zipfile.ZipFile(kit, 'w') as bundle:
+            self.write_kit_manifest(bundle, archive)
+            bundle.writestr('src/' + path, masked)
+            bundle.writestr('magelens-snapshot.json', '{"phpVersion":"8.4.28"}')
+
+        for mode, bundle, prefix in [('restore-snapshot', None, ''), ('restore-kit', kit, 'src/')]:
+            with self.subTest(mode=mode):
+                output = self.root.parent / mode
+                result = self.restore(mode, mapping, archive, output, kit=bundle)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                restored = output / prefix / path.replace('Aaaaaaaa', 'Acmeline')
+                self.assertEqual(restored.read_bytes(), masked.replace(b'Aaaaaaaa', b'Acmeline'))
+
+    @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
+    def test_php_compatibility_checks_masked_templates_on_every_minor(self):
+        names, mapping = self.masking_inputs()
+        self.put('app/design/frontend/Acmeline/theme/page.phtml', '<?php echo "Acmeline" |> trim(...);')
+        result = self.mask_export(names, mapping, environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.5.13'})
+        report = self.php_report(result, blocked=False)
+        self.assertEqual(report['source']['files'], 1)
+        versions = report['source']['versions']
+        self.assertEqual({minor: row['linted'] for minor, row in versions.items()},
+                         {'8.3': 1, '8.4': 1, '8.5': 1, '8.6': 1})
+        self.assertEqual({minor: row['status'] for minor, row in versions.items()},
+                         {'8.3': 'failed', '8.4': 'failed', '8.5': 'passed', '8.6': 'passed'})
+        finding, = report['findings']
+        self.assertEqual((finding['rule'], finding['phpVersions'], finding['severity']),
+                         ('php-syntax', ['8.3', '8.4'], 'warning'))
+        self.assertNotIn('Acmeline', finding['path'])
+
+    @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
+    def test_php_compatibility_masked_syntax_failure_keeps_all_findings(self):
+        names, mapping = self.masking_inputs()
+        self.put('app/design/frontend/Acmeline/theme/page.phtml', '<?php echo "Acmeline" |> trim(...);')
+        self.put('app/code/Acmeline/Mail/Sender.php',
+                 '<?php class Sender { function __construct(stdClass $manager = null) {} }')
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'conflict': {'php': '8.4.28'}}))
+        result = self.mask_export(names, mapping, environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28'})
+        report = self.php_report(result, blocked=True)
+        self.assertFalse(mapping.exists())
+        self.assertNotIn('Acmeline', json.dumps(report))
+        blockers = {f['rule']: f for f in report['findings'] if f['severity'] == 'blocker'}
+        self.assertEqual(set(blockers), {'php-syntax', 'implicit-nullable', 'platform-conflict'})
+        self.assertTrue(blockers['php-syntax']['path'].endswith('/theme/page.phtml'))
+        self.assertEqual(blockers['php-syntax']['line'], 1)
+        self.assertEqual(report['source']['versions']['8.4']['linted'], 2)
+
+    def test_php_compatibility_masked_template_requires_exact_target_linter(self):
+        names, mapping = self.masking_inputs()
+        self.put('app/design/frontend/Merchant/theme/page.phtml', '<?php echo "Acmeline";')
+        result = self.mask_export(names, mapping, environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.999'})
+        report = self.php_report(result, blocked=True)
+        self.assertFalse(mapping.exists())
+        self.assertEqual([f['rule'] for f in report['findings']], ['target-lint-unavailable'])
+
+    def test_php_compatibility_unknown_target_allows_unsampled_patches(self):
+        path = self.root / 'composer.json'
+        root = json.loads(path.read_text())
+        for requirement, conflict in [('8.4.27', {}), ('>8.4.24 <8.4.28 || 8.5.13', {'php-ipv6': '8.5.* || 8.4.25'}),
+                                      ('^8.3', {'php-64bit': '<8.6.1'})]:
+            with self.subTest(requirement=requirement):
+                path.write_text(json.dumps({**root, 'require': {'php': requirement}, 'conflict': conflict}))
+                report = self.php_report(self.run_export(environment={
+                    'MAGELENS_SNAPSHOT_TARGET_PHP': 'unknown',
+                }), blocked=False)
+                self.assertIsNone(report['targetPhp'])
+                self.assertFalse(any(f['severity'] == 'blocker' for f in report['findings']))
+                shutil.rmtree(self.output)
+
+    def test_php_compatibility_can_explicitly_select_exact_client_release(self):
+        php = subprocess.check_output([PHP, '-r', 'echo PHP_VERSION;'], text=True)
+        release = re.match(r'[0-9]+\.[0-9]+\.[0-9]+', php)[0]
+        minor = release.rsplit('.', 1)[0]
+        self.put('app/code/Merchant/Addon/Test.php', '<?php function test() {}')
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'require': {'php': '=' + release}}))
+        result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': release})
+        report = self.php_report(result, blocked=False)
+        self.assertEqual(report['targetPhp'], release)
+        self.assertEqual(report['targetPhpSource'], 'MAGELENS_SNAPSHOT_TARGET_PHP')
+        self.assertEqual(report['source']['versions'][minor]['lintPhp'], php)
+        self.assertEqual(report['platform']['versions'][minor]['php'], release)
+        self.assertFalse(report['source']['unverified'])
+        self.assertEqual({f['phpVersions'][0] for f in report['findings'] if f['severity'] == 'warning'},
+                         {'8.3', '8.4', '8.5', '8.6'} - {minor})
+        with tarfile.open(self.output / 'snapshot.tar.gz') as archive:
+            receipt = json.loads(read_tar_file(archive, 'magelens-snapshot.json'))
+            self.assertEqual(receipt['phpVersion'], php)
+            self.assertEqual(receipt.get('targetPhp', php), release)
+
+    @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
+    def test_php_compatibility_rejects_substituting_a_different_patch(self):
+        self.put('app/code/Merchant/Addon/Test.php', '<?php function test() {}')
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'require': {'php': '8.4.999'}}))
+        report = self.php_report(self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.999'}), blocked=True)
+        self.assertEqual(report['platform']['versions']['8.4']['status'], 'passed')
+        self.assertEqual(report['platform']['versions']['8.4']['php'], '8.4.999')
+        self.assertTrue(report['source']['unverified'])
+        self.assertEqual(report['source']['versions']['8.4']['status'], 'unverified')
+        self.assertEqual([f['rule'] for f in report['findings'] if f['severity'] == 'blocker'], ['target-lint-unavailable'])
+
+    def test_php_compatibility_partial_inventory_replaces_all_defaults(self):
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()),
+                                    'require': {'ext-json': '*', 'ext-mongodb': '*', 'ext-curl': '*'}}))
+        for inventory in ({}, {'curl': True}):
+            result = self.run_export(environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '',
+                                                   'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': json.dumps(inventory)})
+            report = self.php_report(result, blocked=False)
+            self.assertFalse(report['platform']['completeExtensionInventory'])
+            self.assertEqual({f['platform'] for f in report['findings'] if f['severity'] == 'unverified'},
+                             {'ext-json', 'ext-mongodb'} | (set() if inventory else {'ext-curl'}))
+            shutil.rmtree(self.output)
+
+    def test_php_compatibility_classifies_compile_warnings_and_deprecations(self):
+        module = 'app/code/Merchant/Addon'
+        self.put(f'{module}/Interpolation.php', '<?php function render($name) { return "${name}"; }')
+        self.put(f'{module}/Order.php', '<?php function ordered(?array $args = null, string $template) {}')
+        self.put(f'{module}/Switch.php', '<?php foreach ([] as $x) { switch ($x) { default: continue; } }')
+        result = self.run_export()
+        report = self.php_report(result, blocked=True)
+        self.assertEqual({(f['rule'], f['severity']) for f in report['findings']},
+                         {('deprecated-string-interpolation', 'blocker'), ('magento-compile-warning', 'blocker'),
+                          ('optional-before-required', 'blocker')})
+        interpolation = next(f for f in report['findings'] if f['rule'] == 'deprecated-string-interpolation')
+        self.assertIn('{$name}', interpolation['correction'])
+        if PHAR:
+            self.assertEqual(interpolation['phpVersions'], ['8.3', '8.4', '8.5', '8.6'])
+
+    def test_php_compatibility_detects_fully_qualified_null_default(self):
+        self.put('app/code/Merchant/Addon/Resolver.php', r'<?php function resolve(array $args = (\NuLl)) {}')
+        for target, standalone in [('8.4.28', False), ('9.0.0', True)]:
+            with self.subTest(target=target):
+                result = self.run_export(standalone=standalone, environment={'MAGELENS_SNAPSHOT_TARGET_PHP': target})
+                report = self.php_report(result, blocked=True)
+                self.assertTrue(any(f['rule'] == 'implicit-nullable' and f.get('parameter') == '$args'
+                                    for f in report['findings']))
+                if standalone:
+                    self.assertEqual(report['source']['versions']['9.0']['coverage'], 'static-nullability')
+                shutil.rmtree(next(self.output.parent.glob('export.php-compatibility-*')))
+
+    def test_php_compatibility_blocks_staged_files_and_never_executes_them(self):
+        module = 'app/code/Acmeline/Addon'
+        marker = self.root / 'executed'
+        self.put(f'{module}/Mail.php', f"""<?php
+file_put_contents({str(marker)!r}, 'executed');
+class Mail {{
+    public function __construct(stdClass $manager = null) {{}}
+}}
+""")
+        self.put(f'{module}/Resolver.phtml', """<?php
+function first(#[SensitiveParameter] array &$args = NULL) {}
+$second = fn (array $context = null) => $context;
+""")
+        self.put(f'{module}/Ordered.php', '<?php function ordered(array $args = null, string $template) {}')
+        self.put(f'{module}/ZBroken.php', f'<?php if ({CANARY} ) {{ function ( }}')
+        self.put(f'{module}/ZZBroken.php', '<?php function {')
+        target = {'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28'}
+        php_version = subprocess.check_output([PHP, '-r', 'echo PHP_VERSION;'], text=True)
+        for masked in (False, True):
+            with self.subTest(masked=masked):
+                if masked:
+                    names, mapping = self.masking_inputs()
+                    extra = ('--mask-names', str(names), str(mapping))
+                else:
+                    extra = ()
+                self.server.requests.clear()
+                result = self.run_export(extra=extra, key='a1' * 32 if masked else None, environment=target)
+                report = self.php_report(result, blocked=True)
+                self.assertEqual(self.server.requests, ['/', '/product.html', '/category.html'])
+                self.assertEqual(report['exporterPhp'], php_version)
+                self.assertEqual(report['targetPhp'], '8.4.28')
+                versions = report['source']['versions']
+                if PHAR:
+                    self.assertEqual(versions['8.4']['lintPhp'], '8.4.28')
+                    self.assertEqual(versions['8.4']['coverage'], 'native')
+                    self.assertEqual(report['source']['unverified'], [])
+                else:
+                    self.assertEqual(versions['.'.join(php_version.split('.')[:2])]['lintPhp'], php_version)
+                    if versions['8.4']['lintPhp'] != '8.4.28':
+                        self.assertTrue(report['source']['unverified'])
+                nullable = [f for f in report['findings'] if f['rule'] == 'implicit-nullable']
+                self.assertEqual({(Path(f['path']).name, f['line'], f['parameter']) for f in nullable},
+                                 {('Mail.php', 4, '$manager'), ('Resolver.phtml', 2, '$args'),
+                                  ('Resolver.phtml', 3, '$context'), ('Ordered.php', 1, '$args')})
+                ordered = next(f for f in nullable if f['path'].endswith('/Ordered.php'))
+                self.assertIn('required', ordered['correction'])
+                syntax = [f for f in report['findings'] if f['rule'] == 'php-syntax']
+                self.assertEqual({Path(f['path']).name for f in syntax}, {'ZBroken.php', 'ZZBroken.php'})
+                if masked:
+                    self.assertFalse(mapping.exists())
+                    self.assertTrue(all('Acmeline' not in f['path'] for f in nullable + syntax))
+                self.assertFalse(marker.exists())
+                shutil.rmtree(next(self.output.parent.glob('export.php-compatibility-*')))
+
+        self.put(f'{module}/Mail.php', f"<?php file_put_contents({str(marker)!r}, 'executed'); "
+                                         "function mailer(?stdClass $manager = null) {}")
+        self.put(f'{module}/Resolver.phtml', '<?php function resolve(array|null $args = null) {}')
+        self.put(f'{module}/Ordered.php', '<?php function ordered(string $template, ?array $args = null) {}')
+        self.put(f'{module}/ZBroken.php', '<?php function clean() {}')
+        self.put(f'{module}/ZZBroken.php', '<?php function untyped($value = null, mixed $config = null) {}\n'
+                                          'class Clean { function list((Countable&Iterator)|null $value = null) {} }')
+        if not PHAR and versions['8.4']['lintPhp'] != '8.4.28':
+            # A standalone checkout may only have the running PHP CLI.
+            target = {'MAGELENS_SNAPSHOT_TARGET_PHP': re.match(r'[0-9]+\.[0-9]+\.[0-9]+', php_version)[0]}
+        for masked in (False, True):
+            with self.subTest(corrected=True, masked=masked):
+                result = self.mask_export(names, mapping, environment=target) if masked else self.run_export(environment=target)
+                report = self.php_report(result, blocked=False)
+                self.assertEqual(report['findings'], [])
+                self.assertFalse(marker.exists())
+                with tarfile.open(self.output / 'snapshot.tar.gz', 'r:gz') as archive:
+                    self.assertNotIn('php-compatibility.json', archive.getnames())
+                    receipt = json.loads(read_tar_file(archive, 'magelens-snapshot.json'))
+                    self.assertEqual(receipt.get('targetPhp', receipt['phpVersion']), report['targetPhp'])
+                    if masked:
+                        self.assertTrue(mapping.exists())
+                        self.assertFalse(any('Acmeline' in f for f in archive.getnames()))
+                self.assertTrue((self.output / 'snapshot.tar.gz.sha256').is_file())
+                shutil.rmtree(self.output)
+
+    def test_php_compatibility_uses_the_bundled_target_extension_versions(self):
+        path = self.root / 'composer.json'
+        manifest = json.loads(path.read_text())
+        manifest['require'] = {'php': '~8.4.0', 'ext-intl': '^8.4', 'ext-json': '*',
+                               'ext-curl': '^99.0', 'ext-mongodb': '*', 'composer-runtime-api': '^2.2'}
+        path.write_text(json.dumps(manifest))
+        report = self.php_report(self.run_export(environment={
+            'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28', 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
+        }), blocked=True)
+        self.assertEqual(report['source']['files'], 0)
+        self.assertEqual({row['status'] for row in report['source']['versions'].values()}, {'not-required'})
+        self.assertEqual(report['platform']['checked'], 6)
+        self.assertEqual(report['platform']['unverified'], 0)
+        self.assertEqual(report['platform']['profile']['architecture'], 'linux/amd64')
+        self.assertEqual({(f['platform'], f['severity']) for f in report['findings']},
+                         {('ext-curl', 'blocker'), ('ext-mongodb', 'blocker'), ('php', 'warning')})
+        self.assertEqual([f['phpVersions'] for f in report['findings'] if f['platform'] == 'php'],
+                         [['8.3'], ['8.5'], ['8.6']])
+        self.assertEqual({v: row['status'] for v, row in report['platform']['versions'].items()},
+                         {'8.3': 'failed', '8.4': 'passed', '8.5': 'failed', '8.6': 'failed'})
+
+    def test_php_compatibility_blocks_missing_extension_without_other_failures(self):
+        path = self.root / 'composer.json'
+        manifest = json.loads(path.read_text())
+        manifest['require'] = {'ext-mongodb': '*'}
+        path.write_text(json.dumps(manifest))
+        report = self.php_report(self.run_export(environment={
+            'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28', 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
+        }), blocked=True)
+        finding, = report['findings']
+        self.assertEqual((finding['platform'], finding['severity'], finding['available']),
+                         ('ext-mongodb', 'blocker', False))
+
+    def test_php_compatibility_checks_root_and_locked_production_platform(self):
+        root_path = self.root / 'composer.json'
+        manifest = json.loads(root_path.read_text())
+        manifest['require'] = {'php': '~8.3.0 || ^9.0', 'ext-json': '*', 'ext-intl': '>=1.2',
+                               'ext-curl': '*', 'ext-filter': '*'}
+        manifest['config'] = {'platform': {'php': '9.0.0', 'ext-intl': '1.2.3'}}
+        manifest['require-dev'] = {'ext-testdev': '*'}
+        root_path.write_text(json.dumps(manifest))
+        lock_path = self.root / 'composer.lock'
+        lock = json.loads(lock_path.read_text())
+        lock['platform'] = {'php': '~8.3.0 || ^9.0'}
+        lock['packages'][1]['require'] = {'php': '8.4.*', 'ext-imagick': '*', 'ext-mbstring': '*'}
+        lock['packages'][1]['conflict'] = {'php': '8.4.28 || 8.6.*'}
+        lock['packages'][1]['provide'] = {'ext-mbstring': '*'}
+        lock['packages-dev'] = [{'name': 'private/dev', 'require': {'php': '^5', 'ext-testdev': '*'}}]
+        lock_path.write_text(json.dumps(lock))
+        result = self.run_export(environment={
+            'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28',
+            'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': json.dumps({
+                'json': True, 'intl': '1.0.0', 'curl': True, 'imagick': False, 'mbstring': False,
+            }),
+        })
+        report = self.php_report(result, blocked=True)
+        self.assertEqual([(f['phpVersions'], f['severity']) for f in report['findings']
+                          if f['rule'] == 'platform-conflict'], [(['8.4'], 'blocker'), (['8.6'], 'warning')])
+        blockers = [f for f in report['findings'] if f['severity'] == 'blocker']
+        self.assertEqual({(f['path'], f['platform'], f.get('package'), f['rule']) for f in blockers},
+                         {('composer.json', 'php', None, 'platform-requirement'),
+                          ('composer.lock', 'php', None, 'platform-requirement'),
+                          ('composer.lock', 'php', 'private/addon', 'platform-conflict'),
+                          ('composer.json', 'ext-intl', None, 'platform-requirement'),
+                          ('composer.lock', 'ext-imagick', 'private/addon', 'platform-requirement')})
+        self.assertEqual({f['platform'] for f in report['findings'] if f['severity'] == 'unverified'}, {'ext-filter'})
+
+    def test_php_compatibility_unknown_target_blocks_when_no_release_satisfies_composer(self):
+        path = self.root / 'composer.json'
+        root = json.loads(path.read_text())
+        for requirement, conflict in [('<8.3', {}), ('>=8.5', {'php-64bit': '>=8.5'}),
+                                      ('>8.4.25 <8.4.26', {}), ('8.4.27 || 8.6.1', {'php-ipv6': '8.4.* || >8.6.0'})]:
+            with self.subTest(requirement=requirement):
+                path.write_text(json.dumps({**root, 'require': {'php': requirement}, 'conflict': conflict}))
+                report = self.php_report(self.run_export(environment={
+                    'MAGELENS_SNAPSHOT_TARGET_PHP': 'unknown',
+                }), blocked=True)
+                self.assertEqual({row['status'] for row in report['platform']['versions'].values()}, {'failed'})
+                self.assertEqual({f['phpVersions'][0] for f in report['findings'] if f['severity'] == 'blocker'},
+                                 {'8.3', '8.4', '8.5', '8.6'})
+                shutil.rmtree(next(self.output.parent.glob('export.php-compatibility-*')))
+
+    def test_php_compatibility_reports_unknown_target_with_a_viable_release(self):
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'require': {'php': '~8.4.0', 'ext-json': '*'}}))
+        report = self.php_report(self.run_export(environment={
+            'MAGELENS_SNAPSHOT_TARGET_PHP': 'unknown', 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
+        }), blocked=False)
+        self.assertIsNone(report['targetPhp'])
+        self.assertTrue(report['source']['unverified'])
+        self.assertEqual({f['platform'] for f in report['findings']}, {'php', 'ext-json'})
+        self.assertTrue(all(f['severity'] == ('warning' if f['platform'] == 'php' else 'unverified')
+                            for f in report['findings']))
+
+    def test_php_compatibility_checks_php_features_on_each_release(self):
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()),
+                                    'require': {'php': '^8.3', 'php-64bit': '~8.4.0'}}))
+        lock = self.root / 'composer.lock'
+        metadata = json.loads(lock.read_text())
+        metadata['packages'][1]['conflict'] = {'php-ipv6': '8.6.*', 'php-zts': '*', 'php-debug': '*'}
+        lock.write_text(json.dumps(metadata))
+        report = self.php_report(self.run_export(environment={
+            'MAGELENS_SNAPSHOT_TARGET_PHP': '8.5.13',
+        }), blocked=True)
+        self.assertEqual({v: row['status'] for v, row in report['platform']['versions'].items()},
+                         {'8.3': 'failed', '8.4': 'passed', '8.5': 'failed', '8.6': 'failed'})
+        self.assertEqual({row['checked'] for row in report['platform']['versions'].values()}, {5})
+        self.assertEqual([(f['platform'], f['phpVersions'], f['severity']) for f in report['findings']],
+                         [('php-64bit', ['8.3'], 'warning'), ('php-64bit', ['8.5'], 'blocker'),
+                          ('php-64bit', ['8.6'], 'warning'), ('php-ipv6', ['8.6'], 'warning')])
+        self.assertEqual(report['findings'][1]['available'], '8.5.13')
+
+    def test_php_compatibility_extension_inventory_is_independent_of_cli(self):
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'require': {'ext-intl': '*'}}))
+        reports = []
+        for target in ('', '8.4.28', '8.5.13'):
+            report = self.php_report(self.run_export(environment={
+                'MAGELENS_SNAPSHOT_TARGET_PHP': target, 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
+            }), blocked=False)
+            reports.append(report['platform'])
+            shutil.rmtree(self.output)
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(reports[2]['checked'], 1)
+        self.assertEqual(reports[2]['unverified'], 0)
 
     def test_platform_check_must_be_staged_when_required_by_the_loader(self):
         self.put('vendor/composer/autoload_real.php', "<?php\nrequire __DIR__ . '/platform_check.php';\n")

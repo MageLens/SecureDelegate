@@ -14,6 +14,7 @@ final class SnapshotError extends RuntimeException {}
 require __DIR__ . '/store-snapshot-config.php';
 require __DIR__ . '/store-snapshot-mageos.php';
 require __DIR__ . '/store-snapshot-tar.php';
+require __DIR__ . '/store-snapshot-php.php';
 
 final class StoreSnapshot
 {
@@ -50,7 +51,7 @@ final class StoreSnapshot
     private finfo $type;
 
     public function __construct(
-        private string $root, private string $work, private string $scanner, private string $reportPrefix,
+        private string $root, private string $work, private string $scanner, private string $output,
         private ?string $recoveryKey = null,
     )
     {
@@ -65,6 +66,11 @@ final class StoreSnapshot
     public static function inside(string $path, string $directory): bool
     {
         return $path === $directory || str_starts_with($path, $directory . '/');
+    }
+
+    public static function lintedPhpPath(string $path): bool
+    {
+        return str_starts_with($path, 'app/code/') && preg_match('/\.(?:php|phtml)\z/iD', $path) === 1;
     }
 
     private static function url(string $url): array
@@ -342,8 +348,8 @@ REGEX;
             if (!link("{$this->work}/payload/{$id}", "{$this->work}/scan/{$id}.txt")) {
                 throw new SnapshotError('Cannot stage an empty file for secret scanning.');
             }
-        } else {
-            $this->write("scan/{$id}.txt", "\n" . $bytes);
+        } elseif (file_put_contents("{$this->work}/scan/{$id}.txt", ["\n", $bytes]) !== strlen($bytes) + 1) {
+            throw new SnapshotError('Cannot write private snapshot staging.');
         }
     }
 
@@ -523,7 +529,7 @@ REGEX;
             $this->write('diagnostics/private-filenames.json', json_encode($filenameLookup, $format) . "\n");
         }
         $this->write('diagnostics/findings.json', json_encode($report, $format) . "\n");
-        $directory = $this->reportPrefix . '-' . bin2hex(random_bytes(6));
+        $directory = $this->output . '.findings-' . bin2hex(random_bytes(6));
         publishSnapshotDirectory($staged, $directory);
         return $directory . '/findings.json';
     }
@@ -712,7 +718,7 @@ REGEX;
         return $files;
     }
 
-    private function checkComposer(): void
+    private function checkComposer(): array
     {
         $this->checkComposerPlatformCheck();
         $root = json_decode($this->stagedBytes('composer.json'), true, 128, JSON_THROW_ON_ERROR);
@@ -763,6 +769,26 @@ REGEX;
             throw new SnapshotError('A declared eager autoload file is missing from the generated Composer maps (path SHA-256 '
                 . hash('sha256', $path) . '). Rebuild the Composer autoloader before exporting.');
         }
+        return [$root, $lock, $locked];
+    }
+
+    private function checkPhpCompatibility(array $composer, ?string $target, array $substituted = []): void
+    {
+        // The secret scan has already cleared the paths and bytes in this final inventory.
+        $php = new SnapshotPhpCompatibility($this->work . '/payload', $this->entries, $this->root, $target);
+        $report = $php->report(...$composer, substituted: $substituted);
+        $bytes = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
+        if (!in_array('blocker', array_column($report['findings'], 'severity'), true)) {
+            $this->write('result/php-compatibility.json', $bytes);
+            return;
+        }
+        if (!mkdir($this->work . '/compatibility', 0700)) {
+            throw new SnapshotError('PHP compatibility blocked the snapshot. Cannot stage the private report.');
+        }
+        $this->write('compatibility/php-compatibility.json', $bytes);
+        $directory = $this->output . '.php-compatibility-' . bin2hex(random_bytes(6));
+        publishSnapshotDirectory($this->work . '/compatibility', $directory);
+        throw new SnapshotError("PHP compatibility blocked the snapshot. Review $directory/php-compatibility.json and rerun.");
     }
 
     public function export(?string $store, ?string $home, ?array $urls, ?SnapshotNames $names, bool $preview): ?array
@@ -800,25 +826,32 @@ REGEX;
                 throw new SnapshotError('A required Magento or Composer file was not staged. Use a stable, complete installed build.');
             }
         }
+        $target = SnapshotPhpCompatibility::targetPhp();
         $receipt = ['version' => 2, 'storeCode' => $store, 'phpVersion' => PHP_VERSION, ...$probes];
+        if ($target !== null && $target !== PHP_VERSION) {
+            $receipt['targetPhp'] = $target;
+        }
         $this->stage('magelens-snapshot.json', json_encode($receipt, JSON_THROW_ON_ERROR) . "\n", 0644);
         $this->scan();
-        $this->checkComposer();
+        $composerMetadata = $this->checkComposer();
         if ($names === null) {
+            $this->checkPhpCompatibility($composerMetadata, $target);
             return $this->archive($receipt);
         }
 
+        unset($composerMetadata);
         // The original scan has passed. Keep the two inventories separate and release the original bytes as we go.
         removeSnapshotStage($this->work . '/scan');
         $maskedWork = $this->work . '/masked';
         if (!mkdir($maskedWork, 0700)) {
             throw new SnapshotError('Cannot create private masking staging.');
         }
-        $masked = new self($this->root, $maskedWork, $this->scanner, $this->reportPrefix, $this->recoveryKey);
+        $masked = new self($this->root, $maskedWork, $this->scanner, $this->output, $this->recoveryKey);
         $masked->omissions = array_map(static fn (array $entry) => [
             'pathSha256' => hash('sha256', $entry['path']), 'reason' => $entry['reason'],
         ], $this->omissions);
         $paths = new SnapshotPortablePaths();
+        $substituted = [];
         $composer = $this->stagedBytes('composer.json');
         foreach ($this->entries as $id => $entry) {
             $original = $this->work . '/payload/' . $id;
@@ -833,7 +866,12 @@ REGEX;
                 }
                 [$path, $bytes] = $names->maskComposerLock($bytes, $composer, $maskedComposer);
             } else {
-                [$path, $bytes] = $names->mask($entry['path'], $bytes);
+                [$path, $maskedBytes] = $names->mask($entry['path'], $bytes);
+                if ($maskedBytes !== $bytes && SnapshotNames::phpPath($path) && !self::lintedPhpPath($path)) {
+                    $substituted[] = $id;
+                }
+                $bytes = $maskedBytes;
+                unset($maskedBytes);
             }
             if ($entry['path'] === 'magelens-snapshot.json') {
                 $maskedReceipt = self::checkedMaskedReceipt($receipt, $bytes);
@@ -849,6 +887,7 @@ REGEX;
                 $prefix .= '/';
             }
             $masked->stage($path, $bytes, $entry['mode']);
+            unset($bytes);
             if (!unlink($original)) {
                 throw new SnapshotError('Cannot discard original private staging bytes.');
             }
@@ -859,12 +898,13 @@ REGEX;
             }
         }
         $masked->scan();
-        $masked->checkComposer();
+        $maskedComposerMetadata = $masked->checkComposer();
         $maskedConfig = $masked->stagedBytes('app/etc/config.php');
         if (SnapshotConfig::export($maskedConfig, $maskedReceipt['storeCode']) !== $maskedConfig) {
             throw new SnapshotError('The masking rules change the snapshot configuration schema or its supported settings.');
         }
         $names->preview();
+        $masked->checkPhpCompatibility($maskedComposerMetadata, $target, $substituted);
         return $preview ? null : $masked->archive($maskedReceipt);
     }
 
@@ -947,20 +987,43 @@ function snapshotAutomaticOutput(string $root): string
     return rtrim($parent, '/') . '/securedelegate-' . bin2hex(random_bytes(6));
 }
 
-function snapshotBundledScanner(string $stage): string
+function snapshotLinuxArchitecture(): ?string
 {
-    $architecture = match (php_uname('m')) {
+    return PHP_OS_FAMILY === 'Linux' ? match (php_uname('m')) {
         'x86_64' => 'x64',
         'aarch64' => 'arm64',
         default => null,
-    };
-    if (PHP_OS_FAMILY !== 'Linux' || $architecture === null) {
+    } : null;
+}
+
+function snapshotExtractBundledExecutable(string $entry, string $output, string $name, bool $gzip = false): void
+{
+    $input = @fopen($entry, 'rb');
+    $file = @fopen($output, 'xb');
+    try {
+        if ($input === false || $file === false
+            || ($gzip && stream_filter_append($input, 'zlib.inflate', STREAM_FILTER_READ, ['window' => 31]) === false)
+            || !stream_copy_to_stream($input, $file) || !chmod($output, 0700)) {
+            throw new SnapshotError("Cannot unpack bundled $name into private staging.");
+        }
+    } finally {
+        if ($input !== false) {
+            fclose($input);
+        }
+        if ($file !== false) {
+            fclose($file);
+        }
+    }
+}
+
+function snapshotBundledScanner(string $stage): string
+{
+    $architecture = snapshotLinuxArchitecture();
+    if ($architecture === null) {
         throw new SnapshotError('Bundled Gitleaks supports Linux x86-64 and ARM64. Supply an absolute Gitleaks path on this platform.');
     }
     $scanner = $stage . '/gitleaks';
-    if (!copy(__DIR__ . '/gitleaks/gitleaks-linux-' . $architecture, $scanner) || !chmod($scanner, 0700)) {
-        throw new SnapshotError('Cannot unpack bundled Gitleaks into private staging.');
-    }
+    snapshotExtractBundledExecutable(__DIR__ . '/gitleaks/gitleaks-linux-' . $architecture, $scanner, 'Gitleaks');
     return $scanner;
 }
 
@@ -1041,14 +1104,14 @@ function snapshotMain(array $arguments): void
         if ($names !== null && StoreSnapshot::inside(realpath($options[1]) ?: $root, $root)) {
             throw new SnapshotError('Keep the masking rules outside the Magento build.');
         }
-        $result = (new StoreSnapshot($root, $stage, $scanner, $output . '.findings', $key))->export(
+        $result = (new StoreSnapshot($root, $stage, $scanner, $output, $key))->export(
             $store, $home, $urls, $names, $preview,
         );
         if ($result === null) {
             return;
         }
         if ($mapping !== null) {
-            $names->seal($mapping, $key, $result['sha256']);
+            $names->seal($mapping, $key, $result['sha256'], SnapshotPhpCompatibility::targetPhp());
             $sealed = true;
         }
         publishSnapshotDirectory($result['directory'], $output);
@@ -1063,7 +1126,7 @@ function snapshotMain(array $arguments): void
         removeSnapshotStage($stage);
     }
     $filename = $result['filename'];
-    fwrite(STDOUT, "Review $output/$filename before sharing. See manifest.json and $filename.sha256.\n");
+    fwrite(STDOUT, "Review $output/$filename before sharing. See manifest.json, php-compatibility.json and $filename.sha256.\n");
 }
 
 ini_set('display_errors', '0');

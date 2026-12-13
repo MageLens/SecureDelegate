@@ -151,10 +151,10 @@ final class SnapshotNames
         return hex2bin(substr($key, 0, 64));
     }
 
-    public function seal(string $path, string $key, string $digest): void
+    public function seal(string $path, string $key, string $digest, ?string $target = null): void
     {
         $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
-        $body = json_encode(['version' => 1, 'snapshotSha256' => $digest, 'rules' => $this->rules,
+        $body = json_encode(['version' => 1, 'snapshotSha256' => $digest, 'targetPhp' => $target, 'rules' => $this->rules,
             'composerLockContentHash' => $this->originalComposerHash], JSON_THROW_ON_ERROR);
         $bytes = self::HEADER . $nonce . sodium_crypto_secretbox($body, $nonce, $key);
         sodium_memzero($body);
@@ -195,14 +195,16 @@ final class SnapshotNames
         $data = json_decode($plain, true, 16);
         sodium_memzero($plain);
         $composerHash = $data['composerLockContentHash'] ?? null;
+        $target = $data['targetPhp'] ?? null;
         if (($data['version'] ?? null) !== 1 || !is_array($data['rules'] ?? null)
             || !is_string($data['snapshotSha256'] ?? null) || !preg_match('/\A[0-9a-f]{64}\z/D', $data['snapshotSha256'])
+            || ($target !== null && (!is_string($target) || !preg_match(SnapshotPhpCompatibility::RELEASE, $target)))
             || ($composerHash !== null && (!is_string($composerHash) || !preg_match('/\A[0-9a-f]{32}\z/D', $composerHash)))) {
             throw new SnapshotError('The authenticated recovery file has an unsupported format.');
         }
         $names = new self($data['rules']);
         $names->originalComposerHash = $composerHash;
-        return [$names, $data['snapshotSha256']];
+        return [$names, $data['snapshotSha256'], $target];
     }
 
     private static function decodedMatch(string $pattern, string $value): bool
@@ -232,18 +234,10 @@ final class SnapshotNames
                 || basename($path) === '.htaccess' || str_starts_with($value, '#!'));
     }
 
-    private static function validateSyntax(string $path, string $value, string $location): void
+    public static function phpPath(string $path): bool
     {
-        try {
-            $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
-            if (in_array($extension, ['php', 'phtml'], true) || $path === 'bin/magento') {
-                token_get_all($value, TOKEN_PARSE);
-            } elseif (in_array($extension, ['json', 'lock'], true)) {
-                json_decode($value, true, 512, JSON_THROW_ON_ERROR);
-            }
-        } catch (ParseError | JsonException) {
-            throw new SnapshotError("Name substitution produced invalid source syntax ({$location}).");
-        }
+        return in_array(strtolower(pathinfo($path, PATHINFO_EXTENSION)), ['php', 'phtml'], true)
+            || $path === 'bin/magento';
     }
 
     private function substitute(string $value, string $path, bool $isPath, bool $restore): string
@@ -281,8 +275,10 @@ final class SnapshotNames
             $result) !== $value) {
             throw new SnapshotError("Name substitution introduced an ambiguous alias ({$location}).");
         }
-        if ($result !== $value && !$isPath) {
-            self::validateSyntax($path, $result, $location);
+        // PHP is compiled in batches with the selected target after staging.
+        if ($result !== $value && !$isPath && in_array(strtolower(pathinfo($path, PATHINFO_EXTENSION)), ['json', 'lock'], true)
+            && !json_validate($result)) {
+            throw new SnapshotError("Name substitution produced invalid source syntax ({$location}).");
         }
         return $result;
     }
