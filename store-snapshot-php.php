@@ -53,9 +53,12 @@ final class SnapshotPhpCompatibility
     private function platform(): array
     {
         $extensions = self::targetExtensions();
-        $profile = json_decode(file_get_contents(__DIR__ . '/magelens-php-platform.json'), true, flags: JSON_THROW_ON_ERROR);
-        if ($this->target === $profile['packages']['php']) {
+        $profiles = json_decode(file_get_contents(__DIR__ . '/magelens-php-platform.json'), true, flags: JSON_THROW_ON_ERROR);
+        foreach ($profiles as $profile) {
             $packages = $profile['packages'];
+            if ($this->target !== $packages['php']) {
+                continue;
+            }
             unset($profile['packages']);
             if ($extensions !== null) {
                 // A custom inventory replaces every extension, including those in the release image.
@@ -64,18 +67,8 @@ final class SnapshotPhpCompatibility
             }
             return [$packages, $extensions === null, $profile];
         }
-        if ($extensions !== null || getenv('MAGELENS_SNAPSHOT_TARGET_PHP')) {
-            return [$extensions ?? [], false, null];
-        }
-        $packages = [];
-        foreach (get_loaded_extensions() as $name) {
-            $version = phpversion($name);
-            $packages['ext-' . strtolower(str_replace(' ', '-', $name))] = $version === false ? true : $version;
-        }
-        if (PHP_INT_SIZE === 8) {
-            $packages['php-64bit'] = $this->target;
-        }
-        return [$packages, true, ['source' => 'exporter']];
+        // The exporting CLI selects a release but cannot establish which extensions the image loads.
+        return [$extensions ?? [], false, null];
     }
 
     private static function release(string $version): string
@@ -531,7 +524,13 @@ final class SnapshotPhpPlatform
                     }
                     $platform = strtolower($name);
                     $parsed = $this->constraint($constraint);
-                    $candidates = $platform === 'php' ? $phpVersions : ['' => $this->available($platform)];
+                    // The generation images use 64-bit, IPv6-enabled, non-debug, non-thread-safe PHP-FPM.
+                    // Composer versions each present PHP feature with the exact PHP release.
+                    $candidates = match ($platform) {
+                        'php', 'php-64bit', 'php-ipv6' => $phpVersions,
+                        'php-debug', 'php-zts' => array_fill_keys(array_keys($phpVersions), false),
+                        default => ['' => $this->available($platform)],
+                    };
                     foreach ($candidates as $minor => $available) {
                         $result = $this->evaluate($platform, $parsed, $kind === 'conflict', $available);
                         $selected = $minor === '' || $minor === $targetMinor;
@@ -573,6 +572,14 @@ final class SnapshotPhpPlatform
                         }
                         $findings[] = $row;
                     }
+                }
+            }
+        }
+        // Different requirements and conflicts can rule out different releases.
+        if ($targetMinor === null && array_unique(array_column($versions, 'status')) === ['failed']) {
+            foreach ($findings as $index => $finding) {
+                if ($finding['severity'] === 'warning') {
+                    $findings[$index]['severity'] = 'blocker';
                 }
             }
         }

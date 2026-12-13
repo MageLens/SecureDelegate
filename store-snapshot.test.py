@@ -1125,6 +1125,23 @@ echo Acmeline\Badge\Block\Acmeline::html();
             self.assertIn('does not match the authenticated recovery mapping', result.stderr)
             self.assertFalse(rejected.exists())
 
+    def test_masking_large_stylesheet_under_memory_limit(self):
+        names, mapping = self.masking_inputs()
+        path = 'lib/web/banner.css'
+        rule = '.Acmeline { width: 100%; padding: 1rem; }\n'
+        contents = rule * (12_000_000 // len(rule))
+        self.put(path, contents)
+        options = ('-d', 'memory_limit=64M')
+        result = self.mask_export(names, mapping, php_options=options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        archive = self.output / 'snapshot.tar.gz'
+        with tarfile.open(archive) as snapshot:
+            self.assertNotIn(b'Acmeline', read_tar_file(snapshot, path))
+        restored = self.root.parent / 'restored-css'
+        result = self.restore('restore-snapshot', mapping, archive, restored, php_options=options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((restored / path).read_text(), contents)
+
     def test_gzip_export_and_restore_with_large_entries_under_memory_limit(self):
         names, mapping = self.masking_inputs()
         max_file_bytes = 24_000_000  # SnapshotTar::MAX_FILE
@@ -1821,11 +1838,23 @@ $second = fn (array $context = null) => $context;
                           ('composer.lock', 'ext-imagick', 'private/addon', 'platform-requirement')})
         self.assertEqual({f['platform'] for f in report['findings'] if f['severity'] == 'unverified'}, {'ext-filter'})
 
-    def test_php_compatibility_reports_unknown_target(self):
-        root_path = self.root / 'composer.json'
-        manifest = json.loads(root_path.read_text())
-        manifest['require'] = {'php': '^99.0', 'ext-json': '*'}
-        root_path.write_text(json.dumps(manifest))
+    def test_php_compatibility_unknown_target_blocks_when_no_release_satisfies_composer(self):
+        path = self.root / 'composer.json'
+        root = json.loads(path.read_text())
+        for requirement, conflict in [('<8.3', {}), ('>=8.5', {'php-64bit': '>=8.5'})]:
+            with self.subTest(requirement=requirement):
+                path.write_text(json.dumps({**root, 'require': {'php': requirement}, 'conflict': conflict}))
+                report = self.php_report(self.run_export(environment={
+                    'MAGELENS_SNAPSHOT_TARGET_PHP': 'unknown',
+                }), blocked=True)
+                self.assertEqual({row['status'] for row in report['platform']['versions'].values()}, {'failed'})
+                self.assertEqual({f['phpVersions'][0] for f in report['findings'] if f['severity'] == 'blocker'},
+                                 {'8.3', '8.4', '8.5', '8.6'})
+                shutil.rmtree(next(self.output.parent.glob('export.php-compatibility-*')))
+
+    def test_php_compatibility_reports_unknown_target_with_a_viable_release(self):
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'require': {'php': '~8.4.0', 'ext-json': '*'}}))
         report = self.php_report(self.run_export(environment={
             'MAGELENS_SNAPSHOT_TARGET_PHP': 'unknown', 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
         }), blocked=False)
@@ -1834,6 +1863,41 @@ $second = fn (array $context = null) => $context;
         self.assertEqual({f['platform'] for f in report['findings']}, {'php', 'ext-json'})
         self.assertTrue(all(f['severity'] == ('warning' if f['platform'] == 'php' else 'unverified')
                             for f in report['findings']))
+
+    def test_php_compatibility_checks_php_features_on_each_release(self):
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()),
+                                    'require': {'php': '^8.3', 'php-64bit': '~8.4.0'}}))
+        lock = self.root / 'composer.lock'
+        metadata = json.loads(lock.read_text())
+        metadata['packages'][1]['conflict'] = {'php-ipv6': '8.6.*', 'php-zts': '*', 'php-debug': '*'}
+        lock.write_text(json.dumps(metadata))
+        report = self.php_report(self.run_export(environment={
+            'MAGELENS_SNAPSHOT_TARGET_PHP': '8.5.13',
+        }), blocked=True)
+        self.assertEqual({v: row['status'] for v, row in report['platform']['versions'].items()},
+                         {'8.3': 'failed', '8.4': 'passed', '8.5': 'failed', '8.6': 'failed'})
+        self.assertEqual({row['checked'] for row in report['platform']['versions'].values()}, {5})
+        self.assertEqual([(f['platform'], f['phpVersions'], f['severity']) for f in report['findings']],
+                         [('php-64bit', ['8.3'], 'warning'), ('php-64bit', ['8.5'], 'blocker'),
+                          ('php-64bit', ['8.6'], 'warning'), ('php-ipv6', ['8.6'], 'warning')])
+        self.assertEqual(report['findings'][1]['available'], '8.5.13')
+
+    def test_php_compatibility_extension_inventory_is_independent_of_cli(self):
+        path = self.root / 'composer.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'require': {'ext-intl': '*'}}))
+        release = subprocess.check_output([PHP, '-r', 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION.".".PHP_RELEASE_VERSION;'],
+                                          text=True)
+        reports = []
+        for target in ('', release, '8.5.13'):
+            report = self.php_report(self.run_export(environment={
+                'MAGELENS_SNAPSHOT_TARGET_PHP': target, 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
+            }), blocked=False)
+            reports.append(report['platform'])
+            shutil.rmtree(self.output)
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(reports[2]['checked'], 1)
+        self.assertEqual(reports[2]['unverified'], 0)
 
     def test_platform_check_must_be_staged_when_required_by_the_loader(self):
         self.put('vendor/composer/autoload_real.php', "<?php\nrequire __DIR__ . '/platform_check.php';\n")

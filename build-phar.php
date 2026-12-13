@@ -72,7 +72,12 @@ $archive->addFile("$bundle/LICENSE", 'gitleaks/LICENSE');
 $archive->setStub(<<<'PHP'
 <?php
 Phar::mapPhar();
-require 'phar://' . __FILE__ . '/store-snapshot.php';
+// The CLI keeps the entire PHAR in its main script buffer until the stub returns.
+// Start the exporter once that buffer has been released, before masking large files.
+register_shutdown_function(static function (): void {
+    global $argv;
+    require 'phar://' . __FILE__ . '/store-snapshot.php';
+});
 __HALT_COMPILER();
 PHP);
 $archive->setSignatureAlgorithm(Phar::SHA256);
