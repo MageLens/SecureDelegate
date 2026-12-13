@@ -6,10 +6,13 @@ declare(strict_types=1);
 use Composer\Semver\Constraint\Constraint;
 use Composer\Semver\Constraint\ConstraintInterface;
 use Composer\Semver\Constraint\MatchAllConstraint;
+use Composer\Semver\Constraint\MultiConstraint;
 use Composer\Semver\VersionParser;
 
 final class SnapshotPhpCompatibility
 {
+    // The hosted launcher selects the MageLens release independently of the exporting CLI.
+    private const HOSTED_PHP = '8.4.28';
     // Reference releases for standalone Composer checks without a native linter.
     private const RELEASES = ['8.3' => '8.3.37', '8.4' => '8.4.28', '8.5' => '8.5.13', '8.6' => '8.6.0'];
     public const RELEASE = '/\A[1-9][0-9]?\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})\z/D';
@@ -39,7 +42,7 @@ final class SnapshotPhpCompatibility
         }
         $target = getenv('MAGELENS_SNAPSHOT_TARGET_PHP');
         if ($target === false || $target === '') {
-            return self::release(PHP_VERSION);
+            return self::HOSTED_PHP;
         }
         if ($target === 'unknown') {
             return null;
@@ -67,7 +70,7 @@ final class SnapshotPhpCompatibility
             }
             return [$packages, $extensions === null, $profile];
         }
-        // The exporting CLI selects a release but cannot establish which extensions the image loads.
+        // The exporting CLI cannot establish which extensions the generation image loads.
         return [$extensions ?? [], false, null];
     }
 
@@ -88,7 +91,7 @@ final class SnapshotPhpCompatibility
         $packaged = str_starts_with(__DIR__, 'phar://');
         if ($packaged && $architecture !== null) {
             foreach ($minors as $minor) {
-                if (isset($linters[$minor]) && $this->target === self::release(PHP_VERSION)) {
+                if (isset($linters[$minor]) && ($this->target === null || $this->target === self::release(PHP_VERSION))) {
                     // Keep the exact client patch even when the PHAR bundles a different release.
                     continue;
                 }
@@ -191,7 +194,7 @@ final class SnapshotPhpCompatibility
         }
     }
 
-    // Check PHP changed by name substitution outside the app/code compatibility scan.
+    // Restore has no export report. Reject invalid substitutions before publishing the restored tree.
     public function validateSyntax(array $ids): void
     {
         $minor = self::minor($this->target ?? PHP_VERSION);
@@ -202,7 +205,7 @@ final class SnapshotPhpCompatibility
         $this->lintBinary = $linter[0];
         foreach (array_chunk($ids, 128) as $batch) {
             $this->findings = [];
-            $this->lint($batch);
+            $this->lint($batch, syntaxOnly: true);
             foreach ($this->findings as $finding) {
                 if ($finding['rule'] === 'php-lint-incomplete') {
                     throw new SnapshotError('Cannot verify PHP syntax after name substitution.');
@@ -215,7 +218,7 @@ final class SnapshotPhpCompatibility
         $this->findings = [];
     }
 
-    public function report(array $root, array $lock, array $packages): array
+    public function report(array $root, array $lock, array $packages, array $substituted = []): array
     {
         $targetMinor = $this->target === null ? null : self::minor($this->target);
         $minors = array_keys(self::RELEASES);
@@ -245,6 +248,12 @@ final class SnapshotPhpCompatibility
                 foreach (array_chunk($files, 128) as $batch) {
                     $this->lint($batch);
                 }
+                // Outside app/code only syntax and compile failures from changed PHP are in scope.
+                if ($selected) {
+                    foreach (array_chunk($substituted, 128) as $batch) {
+                        $this->lint($batch, syntaxOnly: true);
+                    }
+                }
             } elseif (version_compare($minor, '8.4', '>=')) {
                 if ($static === null) {
                     foreach ($files as $id) {
@@ -258,7 +267,8 @@ final class SnapshotPhpCompatibility
             }
 
             $incomplete = in_array('php-lint-incomplete', array_column($this->findings, 'rule'), true);
-            $missingTarget = $targetMinor === $minor && $files !== [] && self::release($linter[1] ?? '') !== $this->target;
+            $missingTarget = $targetMinor === $minor && ($files !== [] || $substituted !== [])
+                && self::release($linter[1] ?? '') !== $this->target;
             $status = match (true) {
                 $incomplete, $missingTarget => 'unverified',
                 $this->findings !== [] => 'failed',
@@ -299,9 +309,9 @@ final class SnapshotPhpCompatibility
             'exporterPhp' => PHP_VERSION,
             'targetPhp' => $this->target,
             'targetPhpSource' => $this->target === null ? null
-                : (getenv('MAGELENS_SNAPSHOT_TARGET_PHP') ? 'MAGELENS_SNAPSHOT_TARGET_PHP' : 'PHP_VERSION'),
+                : (getenv('MAGELENS_SNAPSHOT_TARGET_PHP') ? 'MAGELENS_SNAPSHOT_TARGET_PHP' : $profile['release']),
             'source' => [
-                'files' => count($files),
+                'files' => count($files) + count($substituted),
                 'versions' => $versions,
                 'unverified' => $unverified,
             ],
@@ -316,7 +326,7 @@ final class SnapshotPhpCompatibility
         ];
     }
 
-    private function lint(array $batch): void
+    private function lint(array $batch, bool $syntaxOnly = false): void
     {
         // Private numeric paths prevent the child command and its output from exposing source filenames.
         [$status, $stdout, $stderr, $truncated] = $this->run($this->lintBinary, ['-l', ...$batch]);
@@ -336,6 +346,8 @@ final class SnapshotPhpCompatibility
                 $fatal = $level === 'Parse error' || $level === 'Fatal error';
                 if ($fatal) {
                     $failures[$id] = true;
+                } elseif ($syntaxOnly) {
+                    continue;
                 }
                 $this->diagnostic((int) $id, (int) $number, $level, $diagnostic);
                 continue;
@@ -354,7 +366,7 @@ final class SnapshotPhpCompatibility
         $remaining = array_keys(array_diff_key($pending, $completed));
         // Some CLI builds stop at an error. Re-run only the files for which no result was emitted.
         if ($remaining !== [] && $completed !== [] && $failures !== []) {
-            $this->lint($remaining);
+            $this->lint($remaining, $syntaxOnly);
             $remaining = [];
         }
         if ($remaining !== [] || $truncated || $unattributed || ($status !== 0) !== ($failures !== [])) {
@@ -513,6 +525,7 @@ final class SnapshotPhpPlatform
             $versions[$minor] = ['php' => $version, 'checked' => 0, 'unverified' => 0, 'status' => 'not-required'];
         }
         $checked = $unverified = 0;
+        $phpConstraints = [];
         $findings = [];
         foreach ([['composer.json', null, $root], ['composer.lock', null, ['require' => $lock['platform'] ?? []]],
             ...array_map(static fn ($name, $package) => ['composer.lock', $name, $package],
@@ -526,14 +539,21 @@ final class SnapshotPhpPlatform
                     $parsed = $this->constraint($constraint);
                     // The generation images use 64-bit, IPv6-enabled, non-debug, non-thread-safe PHP-FPM.
                     // Composer versions each present PHP feature with the exact PHP release.
-                    $candidates = match ($platform) {
-                        'php', 'php-64bit', 'php-ipv6' => $phpVersions,
-                        'php-debug', 'php-zts' => array_fill_keys(array_keys($phpVersions), false),
-                        default => ['' => $this->available($platform)],
-                    };
+                    if (in_array($platform, ['php', 'php-64bit', 'php-ipv6'], true)) {
+                        $candidates = $phpVersions;
+                        if ($targetMinor === null && $parsed !== null) {
+                            $phpConstraints[$kind . ':' . $parsed] = [$parsed, $kind === 'conflict'];
+                        }
+                    } elseif (in_array($platform, ['php-debug', 'php-zts'], true)) {
+                        $candidates = array_fill_keys(array_keys($phpVersions), false);
+                    } else {
+                        $candidates = ['' => $this->available($platform)];
+                    }
                     foreach ($candidates as $minor => $available) {
                         $result = $this->evaluate($platform, $parsed, $kind === 'conflict', $available);
-                        $selected = $minor === '' || $minor === $targetMinor;
+                        // A missing feature such as php-zts is absent on every patch.
+                        $selected = $minor === '' || $minor === $targetMinor
+                            || ($targetMinor === null && $available === false);
                         if ($selected) {
                             if ($result === null) {
                                 $unverified++;
@@ -575,8 +595,9 @@ final class SnapshotPhpPlatform
                 }
             }
         }
-        // Different requirements and conflicts can rule out different releases.
-        if ($targetMinor === null && array_unique(array_column($versions, 'status')) === ['failed']) {
+        // A failing representative for every minor does not exclude other stable patches.
+        if ($targetMinor === null && array_unique(array_column($versions, 'status')) === ['failed']
+            && !self::hasCompatiblePatch(array_keys($phpVersions), $phpConstraints)) {
             foreach ($findings as $index => $finding) {
                 if ($finding['severity'] === 'warning') {
                     $findings[$index]['severity'] = 'blocker';
@@ -584,6 +605,47 @@ final class SnapshotPhpPlatform
             }
         }
         return compact('checked', 'unverified', 'versions', 'findings');
+    }
+
+    private static function hasCompatiblePatch(array $minors, array $constraints): bool
+    {
+        // Between Composer comparison boundaries every stable patch has the same result.
+        // Test the first patch, each boundary itself and its successor (strict bounds and exclusions).
+        $patches = array_fill_keys($minors, [0 => true]);
+        foreach ($constraints as [$constraint]) {
+            self::addPatchBoundaries($constraint, $patches);
+        }
+        foreach ($patches as $minor => $numbers) {
+            foreach ($numbers as $patch => $_) {
+                $version = new Constraint('==', "$minor.$patch.0");
+                foreach ($constraints as [$constraint, $conflict]) {
+                    if ($constraint->matches($version) === $conflict) {
+                        continue 2;
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function addPatchBoundaries(ConstraintInterface $constraint, array &$patches): void
+    {
+        if ($constraint instanceof MultiConstraint) {
+            foreach ($constraint->getConstraints() as $part) {
+                self::addPatchBoundaries($part, $patches);
+            }
+        } elseif ($constraint instanceof Constraint
+            && preg_match('/\A(\d+\.\d+)\.(\d+)\./', $constraint->getVersion(), $match)
+            && isset($patches[$match[1]])) {
+            $minor = $match[1];
+            $patch = (int) $match[2];
+            foreach ([$patch, $patch + 1] as $candidate) {
+                if (preg_match(SnapshotPhpCompatibility::RELEASE, "$minor.$candidate")) {
+                    $patches[$minor][$candidate] = true;
+                }
+            }
+        }
     }
 
     private function available(string $name): string|bool|null

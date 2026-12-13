@@ -776,10 +776,7 @@ REGEX;
     {
         // The secret scan has already cleared the paths and bytes in this final inventory.
         $php = new SnapshotPhpCompatibility($this->work . '/payload', $this->entries, $this->root, $target);
-        if ($substituted !== []) {
-            $php->validateSyntax($substituted);
-        }
-        $report = $php->report(...$composer);
+        $report = $php->report(...$composer, substituted: $substituted);
         $bytes = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
         if (!in_array('blocker', array_column($report['findings'], 'severity'), true)) {
             $this->write('result/php-compatibility.json', $bytes);
