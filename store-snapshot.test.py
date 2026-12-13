@@ -1631,6 +1631,58 @@ echo Acmeline\Badge\Block\Acmeline::html();
                             and '8.4' in f['phpVersions'] for f in report['findings']))
 
     @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
+    def test_legacy_recovery_uses_the_reviewed_snapshot_php_for_both_restore_modes(self):
+        archive = self.root.parent / 'legacy.tar.gz'
+        mapping = self.root.parent / 'legacy.recovery'
+        kit = self.root.parent / 'kit.zip'
+        path = 'app/code/Aaaaaaaa/Addon/Pipe.php'
+        masked = b'<?php function formatAaaaaaaa($value) { return $value |> trim(...); }'
+        receipt = json.dumps({'version': 2, 'storeCode': 'default', 'phpVersion': '8.5.13-1ubuntu1'}).encode()
+        with tarfile.open(archive, 'w:gz', format=tarfile.USTAR_FORMAT) as snapshot:
+            for name, body in [(path, masked), ('magelens-snapshot.json', receipt)]:
+                entry = tarfile.TarInfo(name)
+                entry.size = len(body)
+                snapshot.addfile(entry, io.BytesIO(body))
+
+        # Construct the original v1 recovery format without a targetPhp field.
+        subprocess.run([PHP, '-r', r'''
+            $body = json_encode(['version' => 1, 'snapshotSha256' => hash_file('sha256', $argv[1]),
+                'rules' => [['name' => 'Acmeline', 'alias' => 'Aaaaaaaa']], 'composerLockContentHash' => null]);
+            $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+            file_put_contents($argv[2], "SecureDelegate name mapping v1\n" . $nonce .
+                sodium_crypto_secretbox($body, $nonce, hex2bin(str_repeat('a1', 32))));
+        ''', str(archive), str(mapping)], check=True)
+        with zipfile.ZipFile(kit, 'w') as bundle:
+            self.write_kit_manifest(bundle, archive)
+            bundle.writestr('src/' + path, masked)
+            bundle.writestr('magelens-snapshot.json', '{"phpVersion":"8.4.28"}')
+
+        for mode, bundle, prefix in [('restore-snapshot', None, ''), ('restore-kit', kit, 'src/')]:
+            with self.subTest(mode=mode):
+                output = self.root.parent / mode
+                result = self.restore(mode, mapping, archive, output, kit=bundle)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                restored = output / prefix / path.replace('Aaaaaaaa', 'Acmeline')
+                self.assertEqual(restored.read_bytes(), masked.replace(b'Aaaaaaaa', b'Acmeline'))
+
+    @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
+    def test_php_compatibility_checks_masked_templates_on_every_minor(self):
+        names, mapping = self.masking_inputs()
+        self.put('app/design/frontend/Acmeline/theme/page.phtml', '<?php echo "Acmeline" |> trim(...);')
+        result = self.mask_export(names, mapping, environment={'MAGELENS_SNAPSHOT_TARGET_PHP': '8.5.13'})
+        report = self.php_report(result, blocked=False)
+        self.assertEqual(report['source']['files'], 1)
+        versions = report['source']['versions']
+        self.assertEqual({minor: row['linted'] for minor, row in versions.items()},
+                         {'8.3': 1, '8.4': 1, '8.5': 1, '8.6': 1})
+        self.assertEqual({minor: row['status'] for minor, row in versions.items()},
+                         {'8.3': 'failed', '8.4': 'failed', '8.5': 'passed', '8.6': 'passed'})
+        finding, = report['findings']
+        self.assertEqual((finding['rule'], finding['phpVersions'], finding['severity']),
+                         ('php-syntax', ['8.3', '8.4'], 'warning'))
+        self.assertNotIn('Acmeline', finding['path'])
+
+    @unittest.skipUnless(PHAR, 'Requires the bundled PHP linters')
     def test_php_compatibility_masked_syntax_failure_keeps_all_findings(self):
         names, mapping = self.masking_inputs()
         self.put('app/design/frontend/Acmeline/theme/page.phtml', '<?php echo "Acmeline" |> trim(...);')
@@ -1832,6 +1884,8 @@ $second = fn (array $context = null) => $context;
         report = self.php_report(self.run_export(environment={
             'MAGELENS_SNAPSHOT_TARGET_PHP': '8.4.28', 'MAGELENS_SNAPSHOT_TARGET_EXTENSIONS': '',
         }), blocked=True)
+        self.assertEqual(report['source']['files'], 0)
+        self.assertEqual({row['status'] for row in report['source']['versions'].values()}, {'not-required'})
         self.assertEqual(report['platform']['checked'], 6)
         self.assertEqual(report['platform']['unverified'], 0)
         self.assertEqual(report['platform']['profile']['architecture'], 'linux/amd64')

@@ -29,20 +29,34 @@ final class SnapshotPhpCompatibility
     private int $linted = 0;
 
     public function __construct(private string $payload, private array $entries, string $magentoRoot, private ?string $target,
-        bool $targetOnly = false)
+        bool $targetOnly = false, ?string $legacyPhp = null)
     {
-        $minors = $targetOnly ? [self::minor($target ?? PHP_VERSION)] : array_keys(self::RELEASES);
-        $this->linters = $this->loadLinters($magentoRoot, $minors);
+        if (!$targetOnly) {
+            $this->linters = $this->loadLinters($magentoRoot, array_keys(self::RELEASES));
+            return;
+        }
+
+        // A legacy receipt identifies the exporting CLI. Only a recorded or explicit target pins the patch.
+        $release = self::release($legacyPhp ?? '');
+        if ($target === null && isset(self::RELEASES[self::minor($release)])) {
+            $this->target = $release;
+        }
+        $minor = self::minor($this->target ?? PHP_VERSION);
+        $this->linters = $this->loadLinters($magentoRoot, [$minor]);
+        if ($target === null) {
+            // Prefer a linter from the original PHP line. Without one, retain the old local CLI behavior.
+            $this->target = isset($this->linters[$minor]) ? self::release($this->linters[$minor][1]) : null;
+        }
     }
 
-    public static function targetPhp(): ?string
+    public static function targetPhp(?string $default = self::HOSTED_PHP): ?string
     {
         if (!preg_match(self::CLI_VERSION, PHP_VERSION)) {
             throw new SnapshotError('Run SecureDelegate with a stable PHP release from 8.3 through 8.6.');
         }
         $target = getenv('MAGELENS_SNAPSHOT_TARGET_PHP');
         if ($target === false || $target === '') {
-            return self::HOSTED_PHP;
+            return $default;
         }
         if ($target === 'unknown') {
             return null;
@@ -232,6 +246,7 @@ final class SnapshotPhpCompatibility
             }
         }
 
+        $fileCount = count($files) + count($substituted);
         [$platform, $complete, $profile] = $this->platform();
         $versions = $findings = $phpVersions = [];
         $static = null;
@@ -249,10 +264,8 @@ final class SnapshotPhpCompatibility
                     $this->lint($batch);
                 }
                 // Outside app/code only syntax and compile failures from changed PHP are in scope.
-                if ($selected) {
-                    foreach (array_chunk($substituted, 128) as $batch) {
-                        $this->lint($batch, syntaxOnly: true);
-                    }
+                foreach (array_chunk($substituted, 128) as $batch) {
+                    $this->lint($batch, syntaxOnly: true);
                 }
             } elseif (version_compare($minor, '8.4', '>=')) {
                 if ($static === null) {
@@ -267,12 +280,13 @@ final class SnapshotPhpCompatibility
             }
 
             $incomplete = in_array('php-lint-incomplete', array_column($this->findings, 'rule'), true);
-            $missingTarget = $targetMinor === $minor && ($files !== [] || $substituted !== [])
+            $missingTarget = $targetMinor === $minor && $fileCount > 0
                 && self::release($linter[1] ?? '') !== $this->target;
             $status = match (true) {
                 $incomplete, $missingTarget => 'unverified',
                 $this->findings !== [] => 'failed',
-                $linter !== null => 'passed',
+                $fileCount === 0 => 'not-required',
+                $linter !== null && $this->linted === $fileCount => 'passed',
                 default => 'unverified',
             };
             $versions[$minor] = [
@@ -311,7 +325,7 @@ final class SnapshotPhpCompatibility
             'targetPhpSource' => $this->target === null ? null
                 : (getenv('MAGELENS_SNAPSHOT_TARGET_PHP') ? 'MAGELENS_SNAPSHOT_TARGET_PHP' : $profile['release']),
             'source' => [
-                'files' => count($files) + count($substituted),
+                'files' => $fileCount,
                 'versions' => $versions,
                 'unverified' => $unverified,
             ],

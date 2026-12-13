@@ -65,7 +65,7 @@ If your generation environment runs a different release, set `MAGELENS_SNAPSHOT_
 
 With `MAGELENS_SNAPSHOT_TARGET_PHP=unknown`, source diagnostics on any checked version block publication. The Composer report shows a representative patch for each PHP line. If all representatives fail, SecureDelegate checks whether any stable patch in the supported range satisfies the combined PHP requirements and conflicts. An exact constraint such as `8.4.27` can still pass even when the bundled PHP 8.4 linter is 8.4.28. This does not confirm that the hosted runtime supports the project.
 
-The PHAR checks every final staged `.php` and `.phtml` file under `app/code` on PHP 8.3, 8.4, 8.5 and 8.6. It uses the running CLI when it matches the target and bundled linters for the other versions. Each linter compiles files with all diagnostic levels enabled. The report gives a separate result and the exact lint version for each PHP line. Syntax errors and source diagnostics that Magento raises as exceptions block publication for the selected target. For masked exports, syntax and compile errors in other PHP files changed by masking appear in the same report. [PHP CLI lint](https://www.php.net/releases/8.3/en.php) · [Mage-OS error handler](https://github.com/mage-os/mageos-magento2/blob/4.0.0/lib/internal/Magento/Framework/App/ErrorHandler.php)
+The PHAR checks every final staged `.php` and `.phtml` file under `app/code` on PHP 8.3, 8.4, 8.5 and 8.6. It uses the running CLI when it matches the target and bundled linters for the other versions. Each linter compiles files with all diagnostic levels enabled. The report gives a separate result and the exact lint version for each PHP line. Syntax errors and source diagnostics that Magento raises as exceptions block publication for the selected target. For masked exports, each available linter also checks PHP files changed by masking outside `app/code` for syntax and compile errors. A version passes only after its linter has checked every file in scope. The report shows `not-required` when there are no files to check. [PHP CLI lint](https://www.php.net/releases/8.3/en.php) · [Mage-OS error handler](https://github.com/mage-os/mageos-magento2/blob/4.0.0/lib/internal/Magento/Framework/App/ErrorHandler.php)
 
 SecureDelegate checks Composer requirements and conflicts in the root project and locked production packages for every supported PHP release. This includes `php`, `php-64bit`, `php-ipv6`, `php-debug` and `php-zts`. The generation images use 64-bit PHP-FPM with IPv6 enabled, without debug or thread safety.
 
@@ -112,7 +112,11 @@ Matching applies to literal occurrences in filenames and in supported UTF-8 sour
 
 ## Restore locally
 
-Both restore commands require the original gzip-compressed TAR snapshot, its recovery file and the original key. The recovery file records the selected PHP release so restore can check changed PHP files with the same parser. If you used a separate CLI for export, keep it available through `MAGELENS_SNAPSHOT_LINT_PHP`. To restore a Cypress or Playwright suite, also supply the reviewed generated kit ZIP. Each command writes to a new directory for inspection and leaves the input archives intact.
+Both restore commands require the original gzip-compressed TAR snapshot, its recovery file and the original key. The recovery file records the selected PHP release so restore can check changed PHP files with the same parser. If you used a separate CLI for export, keep it available through `MAGELENS_SNAPSHOT_LINT_PHP`.
+
+For older recovery files without a target, restore uses the original snapshot’s `phpVersion` to select a linter from the same PHP line. If the version is missing or that PHP line is unavailable, restore uses the local CLI. You can set `MAGELENS_SNAPSHOT_TARGET_PHP` to specify an exact release for these older files.
+
+To restore a Cypress or Playwright suite, also supply the reviewed generated kit ZIP. Each command writes to a new directory for inspection and leaves the input archives intact.
 
 ```sh
 php "$phar" restore-snapshot /private/snapshot.recovery \
